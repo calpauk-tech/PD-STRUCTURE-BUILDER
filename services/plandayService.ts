@@ -288,10 +288,99 @@ function parseError(text: string): string {
     return text.substring(0, 300);
 }
 
+// --- Active Entity & Department Filtering Helpers ---
+
+export function isEntityActive(item: any): boolean {
+    if (!item) return false;
+    if (item.isActive === false || item.IsActive === false || item.isActive === 'false' || item.IsActive === 'false') return false;
+    if (item.isDeleted || item.status === 'Deleted') return false;
+    return true;
+}
+
+export function getActiveDepartmentIds(departments: Department[] = []): Set<number> {
+    const ids = new Set<number>();
+    for (const dept of departments) {
+        if (!isEntityActive(dept)) continue;
+        const rawId = (dept as any).id !== undefined
+            ? (dept as any).id
+            : ((dept as any).departmentId !== undefined ? (dept as any).departmentId : (dept as any).DepartmentId);
+        if (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') {
+            const numId = Number(rawId);
+            if (Number.isFinite(numId)) {
+                ids.add(numId);
+            }
+        }
+    }
+    return ids;
+}
+
+export function filterActiveSections(sections: Section[] = [], departments: Department[] = []): Section[] {
+    const activeDeptIds = getActiveDepartmentIds(departments);
+    if (activeDeptIds.size === 0) return [];
+    return sections.filter((section) => {
+        if (!isEntityActive(section)) return false;
+        const rawDeptId = section.departmentId !== undefined
+            ? section.departmentId
+            : ((section as any).DepartmentId !== undefined ? (section as any).DepartmentId : (section as any).department?.id);
+        if (rawDeptId === undefined || rawDeptId === null || String(rawDeptId).trim() === '') return false;
+        const deptId = Number(rawDeptId);
+        return Number.isFinite(deptId) && activeDeptIds.has(deptId);
+    });
+}
+
+export function filterActivePositions(
+    positions: Position[] = [],
+    departments: Department[] = [],
+    sections?: Section[]
+): Position[] {
+    const activeDeptIds = getActiveDepartmentIds(departments);
+    if (activeDeptIds.size === 0) return [];
+
+    const activeSectionDeptMap = new Map<number, number>();
+    if (sections && sections.length > 0) {
+        for (const sec of filterActiveSections(sections, departments)) {
+            const secId = Number(sec.id);
+            const deptId = Number(sec.departmentId);
+            if (Number.isFinite(secId) && Number.isFinite(deptId)) {
+                activeSectionDeptMap.set(secId, deptId);
+            }
+        }
+    }
+
+    return positions.filter((pos) => {
+        if (!isEntityActive(pos)) return false;
+
+        const rawDeptId = pos.departmentId !== undefined
+            ? pos.departmentId
+            : ((pos as any).DepartmentId !== undefined ? (pos as any).DepartmentId : (pos as any).department?.id);
+
+        if (rawDeptId !== undefined && rawDeptId !== null && String(rawDeptId).trim() !== '') {
+            const deptId = Number(rawDeptId);
+            return Number.isFinite(deptId) && activeDeptIds.has(deptId);
+        }
+
+        if (Array.isArray((pos as any).departmentIds) && (pos as any).departmentIds.length > 0) {
+            return (pos as any).departmentIds.some((id: any) => {
+                const numId = Number(id);
+                return Number.isFinite(numId) && activeDeptIds.has(numId);
+            });
+        }
+
+        const rawSecId = pos.sectionId !== undefined ? pos.sectionId : (pos as any).SectionId;
+        if (rawSecId !== undefined && rawSecId !== null && String(rawSecId).trim() !== '') {
+            const secDeptId = activeSectionDeptMap.get(Number(rawSecId));
+            return secDeptId !== undefined && activeDeptIds.has(secDeptId);
+        }
+
+        return false;
+    });
+}
+
 // --- Planday Departments API ---
 
 export async function fetchDepartments(): Promise<Department[]> {
-    return fetchPaginatedData('/hr/v1.0/departments');
+    const data = await fetchPaginatedData('/hr/v1.0/departments');
+    return data.filter(isEntityActive);
 }
 
 export async function createDepartment(name: string, number: string | null = null): Promise<Department> {
@@ -497,6 +586,16 @@ export async function fetchPositionById(positionId: number): Promise<Position> {
     const text = await response.text();
     const parsed = safeJsonParse(text);
     const data = parsed?.data || parsed;
+    const rawDeptId = data.departmentId !== undefined
+        ? data.departmentId
+        : (data.DepartmentId !== undefined ? data.DepartmentId : data.department?.id);
+    const normalizedDeptId = (rawDeptId !== undefined && rawDeptId !== null && String(rawDeptId).trim() !== '')
+        ? Number(rawDeptId)
+        : undefined;
+    const rawSecId = data.sectionId !== undefined ? data.sectionId : (data.SectionId !== undefined ? data.SectionId : undefined);
+    const normalizedSecId = (rawSecId !== undefined && rawSecId !== null && String(rawSecId).trim() !== '')
+        ? Number(rawSecId)
+        : undefined;
     return {
         ...data,
         id: data.id !== undefined ? data.id : (data.positionId !== undefined ? data.positionId : positionId),
@@ -506,8 +605,8 @@ export async function fetchPositionById(positionId: number): Promise<Position> {
         validFrom: data.validFrom || data.startDate || data.StartDate || undefined,
         validTo: data.validTo || data.endDate || data.EndDate || undefined,
         isActive: data.isActive !== undefined ? data.isActive : (data.IsActive !== undefined ? data.IsActive : undefined),
-        departmentId: data.departmentId !== undefined ? data.departmentId : (data.DepartmentId !== undefined ? data.DepartmentId : undefined),
-        sectionId: data.sectionId !== undefined ? data.sectionId : (data.SectionId !== undefined ? data.SectionId : undefined),
+        departmentId: normalizedDeptId !== undefined && Number.isFinite(normalizedDeptId) ? normalizedDeptId : undefined,
+        sectionId: normalizedSecId !== undefined && Number.isFinite(normalizedSecId) ? normalizedSecId : undefined,
         employeeGroupId: data.employeeGroupId !== undefined ? data.employeeGroupId : (data.EmployeeGroupId !== undefined ? data.EmployeeGroupId : undefined),
         affectRevenue: data.affectRevenue !== undefined ? data.affectRevenue : (data.AffectRevenue !== undefined ? data.AffectRevenue : undefined),
         revenueUnitId: data.revenueUnitId !== undefined ? data.revenueUnitId : (data.RevenueUnitId !== undefined ? data.RevenueUnitId : (data.revenueUnit?.id || undefined)),
@@ -515,33 +614,62 @@ export async function fetchPositionById(positionId: number): Promise<Position> {
     };
 }
 
-export async function fetchPositions(skillsOrHasSkills?: boolean | Skill[] | number): Promise<Position[]> {
-    const isItemActive = (item: any): boolean => {
-        if (!item) return false;
-        if (item.isActive === false || item.IsActive === false || item.isActive === 'false' || item.IsActive === 'false') return false;
-        if (item.isDeleted || item.status === 'Deleted') return false;
-        return true;
-    };
+export async function fetchPositions(
+    skillsOrHasSkills?: boolean | Skill[] | number,
+    departments?: Department[],
+    sections?: Section[]
+): Promise<Position[]> {
+    // Always verify active departments from the departments endpoint before considering any position active
+    const activeDepartments = departments !== undefined ? departments : await fetchDepartments();
+    const activeDeptIds = getActiveDepartmentIds(activeDepartments);
+    if (activeDeptIds.size === 0) {
+        return [];
+    }
 
     const rawPositions = await fetchPaginatedData('/scheduling/v1.0/positions');
-    const basePositions: Position[] = rawPositions
-        .filter(isItemActive)
-        .map((p: any) => ({
-            ...p,
-            id: p.id !== undefined ? p.id : (p.positionId !== undefined ? p.positionId : 0),
-            name: p.name || p.title || '',
-            departmentId: p.departmentId !== undefined ? p.departmentId : (p.DepartmentId !== undefined ? p.DepartmentId : undefined),
-            sectionId: p.sectionId !== undefined ? p.sectionId : (p.SectionId !== undefined ? p.SectionId : undefined),
-            employeeGroupId: p.employeeGroupId !== undefined ? p.employeeGroupId : (p.EmployeeGroupId !== undefined ? p.EmployeeGroupId : undefined),
-            startDate: p.startDate || p.StartDate || undefined,
-            endDate: p.endDate || p.EndDate || undefined,
-            validFrom: p.validFrom || p.startDate || p.StartDate || undefined,
-            validTo: p.validTo || p.endDate || p.EndDate || undefined,
-            isActive: p.isActive !== undefined ? p.isActive : (p.IsActive !== undefined ? p.IsActive : undefined),
-            affectRevenue: p.affectRevenue !== undefined ? p.affectRevenue : (p.AffectRevenue !== undefined ? p.AffectRevenue : undefined),
-            revenueUnitId: p.revenueUnitId !== undefined ? p.revenueUnitId : (p.RevenueUnitId !== undefined ? p.RevenueUnitId : (p.revenueUnit?.id || undefined)),
-            skillIds: Array.isArray(p.skillIds) ? p.skillIds : (Array.isArray(p.SkillIds) ? p.SkillIds : [])
-        }));
+    const mappedPositions: Position[] = rawPositions
+        .filter(isEntityActive)
+        .map((p: any) => {
+            const rawDeptId = p.departmentId !== undefined
+                ? p.departmentId
+                : (p.DepartmentId !== undefined ? p.DepartmentId : p.department?.id);
+            const normalizedDeptId = (rawDeptId !== undefined && rawDeptId !== null && String(rawDeptId).trim() !== '')
+                ? Number(rawDeptId)
+                : undefined;
+            const rawSecId = p.sectionId !== undefined ? p.sectionId : (p.SectionId !== undefined ? p.SectionId : undefined);
+            const normalizedSecId = (rawSecId !== undefined && rawSecId !== null && String(rawSecId).trim() !== '')
+                ? Number(rawSecId)
+                : undefined;
+            return {
+                ...p,
+                id: p.id !== undefined ? p.id : (p.positionId !== undefined ? p.positionId : 0),
+                name: p.name || p.title || '',
+                departmentId: normalizedDeptId !== undefined && Number.isFinite(normalizedDeptId) ? normalizedDeptId : undefined,
+                sectionId: normalizedSecId !== undefined && Number.isFinite(normalizedSecId) ? normalizedSecId : undefined,
+                employeeGroupId: p.employeeGroupId !== undefined ? p.employeeGroupId : (p.EmployeeGroupId !== undefined ? p.EmployeeGroupId : undefined),
+                startDate: p.startDate || p.StartDate || undefined,
+                endDate: p.endDate || p.EndDate || undefined,
+                validFrom: p.validFrom || p.startDate || p.StartDate || undefined,
+                validTo: p.validTo || p.endDate || p.EndDate || undefined,
+                isActive: p.isActive !== undefined ? p.isActive : (p.IsActive !== undefined ? p.IsActive : undefined),
+                affectRevenue: p.affectRevenue !== undefined ? p.affectRevenue : (p.AffectRevenue !== undefined ? p.AffectRevenue : undefined),
+                revenueUnitId: p.revenueUnitId !== undefined ? p.revenueUnitId : (p.RevenueUnitId !== undefined ? p.RevenueUnitId : (p.revenueUnit?.id || undefined)),
+                skillIds: Array.isArray(p.skillIds) ? p.skillIds : (Array.isArray(p.SkillIds) ? p.SkillIds : [])
+            };
+        });
+
+    let resolvedSections: Section[] = sections ? filterActiveSections(sections, activeDepartments) : [];
+    const needsSectionLookup = !sections && mappedPositions.some(p =>
+        p.departmentId === undefined &&
+        (!Array.isArray((p as any).departmentIds) || (p as any).departmentIds.length === 0) &&
+        p.sectionId !== undefined
+    );
+    if (needsSectionLookup) {
+        resolvedSections = await fetchAllSections(activeDepartments).catch(() => []);
+    }
+
+    // Filter out positions belonging to inactive/unlisted departments BEFORE any per-position skill lookup
+    const basePositions = filterActivePositions(mappedPositions, activeDepartments, resolvedSections);
 
     // If there are any skills created in the portal (minimum 1), the app will have to
     // use GET /scheduling/v1.0/positions/{positionId} when looking up positions in order
@@ -572,16 +700,19 @@ export async function fetchPositions(skillsOrHasSkills?: boolean | Skill[] | num
                     if (!pos.id) return pos;
                     try {
                         const detail = await fetchPositionById(pos.id);
-                        if (!isItemActive(detail)) {
+                        if (!isEntityActive(detail)) {
                             return null;
                         }
-                        return {
+                        const merged: Position = {
                             ...pos,
                             ...detail,
+                            departmentId: detail.departmentId !== undefined ? detail.departmentId : pos.departmentId,
+                            sectionId: detail.sectionId !== undefined ? detail.sectionId : pos.sectionId,
                             affectRevenue: detail.affectRevenue !== undefined ? detail.affectRevenue : pos.affectRevenue,
                             revenueUnitId: detail.revenueUnitId !== undefined ? detail.revenueUnitId : pos.revenueUnitId,
                             skillIds: Array.isArray(detail.skillIds) ? detail.skillIds : []
                         };
+                        return merged;
                     } catch (err) {
                         console.warn(`Could not lookup position ${pos.id} for skills:`, err);
                         return pos;
@@ -590,10 +721,10 @@ export async function fetchPositions(skillsOrHasSkills?: boolean | Skill[] | num
             );
             detailedPositions.push(...chunkResults.filter((p): p is Position => p !== null));
         }
-        return detailedPositions.filter(isItemActive);
+        return filterActivePositions(detailedPositions, activeDepartments, resolvedSections);
     }
 
-    return basePositions.filter(isItemActive);
+    return basePositions;
 }
 
 export async function createPosition(payload: any): Promise<Position> {
@@ -628,71 +759,85 @@ export async function fetchPortalInfo(): Promise<any> {
 
 // --- Planday Sections API ---
 
-export async function fetchSections(departmentId?: number): Promise<Section[]> {
-    const isSectionActive = (item: any): boolean => {
-        if (!item) return false;
-        if (item.isActive === false || item.IsActive === false || item.isActive === 'false' || item.IsActive === 'false') return false;
-        if (item.isDeleted || item.status === 'Deleted') return false;
-        return true;
+function mapRawSection(item: any, fallbackDepartmentId?: number): Section {
+    const rawDeptId = item.departmentId !== undefined
+        ? item.departmentId
+        : (item.DepartmentId !== undefined ? item.DepartmentId : (item.department?.id !== undefined ? item.department.id : fallbackDepartmentId));
+    const normalizedDeptId = (rawDeptId !== undefined && rawDeptId !== null && String(rawDeptId).trim() !== '')
+        ? Number(rawDeptId)
+        : 0;
+    return {
+        id: item.id !== undefined ? item.id : (item.sectionId !== undefined ? item.sectionId : 0),
+        name: item.name || '',
+        departmentId: Number.isFinite(normalizedDeptId) ? normalizedDeptId : 0,
+        color: item.color || null,
+        isActive: item.isActive !== undefined ? item.isActive : (item.IsActive !== undefined ? item.IsActive : undefined)
     };
+}
+
+export async function fetchSections(departmentId?: number, departments?: Department[]): Promise<Section[]> {
+    // Always verify active departments from the departments endpoint before considering any section active
+    const activeDepartments = departments !== undefined ? departments : await fetchDepartments();
+    const activeDeptIds = getActiveDepartmentIds(activeDepartments);
+    if (activeDeptIds.size === 0) {
+        return [];
+    }
+    if (departmentId !== undefined && !activeDeptIds.has(Number(departmentId))) {
+        return [];
+    }
 
     const endpoint = departmentId !== undefined 
         ? `/scheduling/v1.0/sections?departmentId=${departmentId}` 
         : `/scheduling/v1.0/sections`;
     const data = await fetchPaginatedData(endpoint);
-    return data
-        .filter(isSectionActive)
-        .map((item: any) => ({
-            id: item.id !== undefined ? item.id : (item.sectionId !== undefined ? item.sectionId : 0),
-            name: item.name || '',
-            departmentId: item.departmentId !== undefined ? item.departmentId : (departmentId || 0),
-            color: item.color || null,
-            isActive: item.isActive !== undefined ? item.isActive : (item.IsActive !== undefined ? item.IsActive : undefined)
-        }));
+    const mapped = data
+        .filter(isEntityActive)
+        .map((item: any) => mapRawSection(item, departmentId));
+
+    return filterActiveSections(mapped, activeDepartments);
 }
 
 export async function fetchAllSections(departments?: Department[]): Promise<Section[]> {
-    const isSectionActive = (s: Section) => s.isActive !== false && (s as any).IsActive !== false && (s as any).isActive !== 'false' && (s as any).IsActive !== 'false';
-
-    // If departments provided, try fetching per department to be guaranteed complete data
-    if (departments && departments.length > 0) {
-        try {
-            // First attempt: try general endpoint if it returns everything
-            const general = await fetchSections().catch(() => null);
-            if (general && general.length > 0) {
-                return general.filter(isSectionActive);
-            }
-        } catch { }
-
-        // Fallback or full coverage: fetch for each department in parallel
-        const results = await Promise.all(
-            departments.map(async (d) => {
-                try {
-                    return await fetchSections(d.id);
-                } catch (err) {
-                    console.warn(`Could not fetch sections for department ${d.id}:`, err);
-                    return [];
-                }
-            })
-        );
-        const combined = results.flat();
-        const seen = new Set<number>();
-        return combined
-            .filter(isSectionActive)
-            .filter(s => {
-                if (s.id && seen.has(s.id)) return false;
-                if (s.id) seen.add(s.id);
-                return true;
-            });
-    }
-
-    // Otherwise try general endpoint
-    try {
-        const sections = await fetchSections();
-        return sections.filter(isSectionActive);
-    } catch {
+    // Always verify active departments from the departments endpoint before considering any section active
+    const activeDepartments = departments !== undefined ? departments : await fetchDepartments();
+    const activeDeptIds = getActiveDepartmentIds(activeDepartments);
+    if (activeDeptIds.size === 0) {
         return [];
     }
+
+    const dedupeSections = (list: Section[]): Section[] => {
+        const seen = new Set<number>();
+        return list.filter(s => {
+            if (s.id && seen.has(s.id)) return false;
+            if (s.id) seen.add(s.id);
+            return true;
+        });
+    };
+
+    try {
+        // First attempt: try general endpoint if it returns everything
+        const rawGeneral = await fetchPaginatedData('/scheduling/v1.0/sections').catch(() => null);
+        if (rawGeneral && rawGeneral.length > 0) {
+            const mappedGeneral = rawGeneral
+                .filter(isEntityActive)
+                .map((item: any) => mapRawSection(item));
+            return dedupeSections(filterActiveSections(mappedGeneral, activeDepartments));
+        }
+    } catch { }
+
+    // Fallback or full coverage: fetch for each active department in parallel
+    const results = await Promise.all(
+        activeDepartments.map(async (d) => {
+            try {
+                return await fetchSections(d.id, activeDepartments);
+            } catch (err) {
+                console.warn(`Could not fetch sections for department ${d.id}:`, err);
+                return [];
+            }
+        })
+    );
+    const combined = results.flat();
+    return dedupeSections(filterActiveSections(combined, activeDepartments));
 }
 
 export async function createSection(departmentId: number, name: string, color?: string | null): Promise<Section> {

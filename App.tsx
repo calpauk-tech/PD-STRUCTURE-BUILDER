@@ -40,9 +40,14 @@ import {
     fetchAllSections,
     createSection,
     updateSection,
-    deleteSection
+    deleteSection,
+    filterActiveSections,
+    filterActivePositions
 } from './services/plandayService';
 import { checkForUSDateFormat, parseDateWithFormat } from './utils/dateParsing';
+import { autoMapColumns, type MappingFieldKey } from './utils/columnAutoMapping';
+import { validateReviewItems, formatActionTypeLabel, type ValidationFieldType, type ItemValidationError, type ValidationSummary, type AllowedTargetOption } from './utils/reviewValidation';
+import { SearchableOptionSelect } from './components/SearchableOptionSelect';
 
 // --- SVG Icons ---
 const CheckIcon: React.FC<{ className?: string }> = ({ className }) => (<svg className={className} fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7" /></svg>);
@@ -68,10 +73,18 @@ const SectionIcon: React.FC<{ className?: string }> = ({ className }) => (
 const TYPE_ORDER: Record<string, number> = {
     'department': 1,
     'employee_group': 2,
-    'section': 3,
-    'position': 4,
-    'skill': 5
+    'skill': 3,
+    'section': 4,
+    'position': 5
 };
+
+const EXECUTION_ORDER = [
+    'department',
+    'employee_group',
+    'skill',
+    'section',
+    'position'
+] as const;
 
 // --- Component Modals ---
 
@@ -266,6 +279,17 @@ export default function App() {
         sections: []
     });
 
+    // Only sections and positions belonging to currently active (listed) departments are considered active anywhere in the app
+    const activeSections = useMemo(
+        () => filterActiveSections(currentStructure.sections || [], currentStructure.departments),
+        [currentStructure.sections, currentStructure.departments]
+    );
+
+    const activePositions = useMemo(
+        () => filterActivePositions(currentStructure.positions || [], currentStructure.departments, activeSections),
+        [currentStructure.positions, currentStructure.departments, activeSections]
+    );
+
     // Template options
     const [includeDepartments, setIncludeDepartments] = useState(true);
     const [includeEmployeeGroups, setIncludeEmployeeGroups] = useState(true);
@@ -320,16 +344,29 @@ export default function App() {
     const [posSkillsColumn, setPosSkillsColumn] = useState<string>('');
     const [posPayrollColumn, setPosPayrollColumn] = useState<string>('');
     const [posRevenueUnitColumn, setPosRevenueUnitColumn] = useState<string>('');
+    const [mappingSources, setMappingSources] = useState<Partial<Record<MappingFieldKey, 'auto' | 'manual'>>>({});
 
     // Review state
     const [reviewItems, setReviewItems] = useState<StructureReviewItem[]>([]);
     const [validationWarnings, setValidationWarnings] = useState<string[]>([]);
-    const [reviewTab, setReviewTab] = useState<'all' | 'create' | 'skip' | 'delete' | 'update'>('all');
+    const [reviewTab, setReviewTab] = useState<'all' | 'create' | 'skip' | 'delete' | 'update' | 'errors'>('all');
     const [reviewSearch, setReviewSearch] = useState('');
+    const [reviewPage, setReviewPage] = useState<number>(1);
+    const [reviewPageSize, setReviewPageSize] = useState<50 | 100 | 200 | 'all'>(50);
     const [newItemName, setNewItemName] = useState('');
     const [newItemType, setNewItemType] = useState<'department' | 'employee_group' | 'skill' | 'position' | 'section'>('department');
     const [newItemDeptId, setNewItemDeptId] = useState<number | ''>('');
     const [newItemColor, setNewItemColor] = useState<string>('');
+    const [bulkField, setBulkField] = useState<ValidationFieldType>('employeeGroup');
+    const [bulkCurrentValue, setBulkCurrentValue] = useState<string>('');
+    const [bulkNewValue, setBulkNewValue] = useState<string>('');
+    const [bulkOnlyFiltered, setBulkOnlyFiltered] = useState<boolean>(false);
+    const [bulkCustomSelections, setBulkCustomSelections] = useState<Record<string, string>>({});
+    const [originalInvalidValues, setOriginalInvalidValues] = useState<Record<string, string>>({});
+    const [resolvedInSessionRows, setResolvedInSessionRows] = useState<Set<number>>(new Set());
+    const [validationResolutionNote, setValidationResolutionNote] = useState<string>('');
+    const [requiresRevalidation, setRequiresRevalidation] = useState<boolean>(false);
+    const [revalidatedCleanBanner, setRevalidatedCleanBanner] = useState<boolean>(false);
 
     // Execution state
     const [isExecuting, setIsExecuting] = useState(false);
@@ -359,291 +396,80 @@ export default function App() {
                 }
             } catch { }
         }
-    }, []);    // Helper: auto-detect column matching
+    }, []);    // Helper: auto-detect column matching (closest match wins, one-to-one during automap)
     const autoDetectColumns = (headers: string[]) => {
-        let detectedDept = '';
-        let detectedDeptUpdateName = '';
-        let detectedGroup = '';
-        let detectedDeptNum = '';
-        let detectedWageType = '';
-        let detectedRate = '';
-        let detectedSalCode = '';
-        let detectedSalCode2 = '';
+        const mapped = autoMapColumns(headers, appMode);
 
-        let detSkillName = '';
-        let detSkillDesc = '';
+        setDeptColumn(mapped.deptColumn);
+        setDeptUpdateNameColumn(mapped.deptUpdateNameColumn);
+        setGroupColumn(mapped.groupColumn);
+        setDeptNumberColumn(mapped.deptNumberColumn);
+        setWageTypeColumn(mapped.wageTypeColumn);
+        setRateColumn(mapped.rateColumn);
+        setSalaryCodeColumn(mapped.salaryCodeColumn);
+        setSalaryCode2Column(mapped.salaryCode2Column);
 
-        let detSectionName = '';
-        let detSectionDept = '';
-        let detSectionColor = '';
-        let detSectionUpdateName = '';
+        setSkillNameColumn(mapped.skillNameColumn);
+        setSkillDescColumn(mapped.skillDescColumn);
 
-        let detPosName = '';
-        let detPosUpdateName = '';
-        let detPosDept = '';
-        let detPosSection = '';
-        let detPosGroup = '';
-        let detPosColor = '';
-        let detPosValidFrom = '';
-        let detPosValidTo = '';
-        let detPosSkills = '';
-        let detPosPayroll = '';
-        let detPosRevenueUnit = '';
+        setSectionNameColumn(mapped.sectionNameColumn);
+        setSectionDeptColumn(mapped.sectionDeptColumn);
+        setSectionColorColumn(mapped.sectionColorColumn);
+        setSectionUpdateNameColumn(mapped.sectionUpdateNameColumn);
 
-        for (const h of headers) {
-            const clean = h.trim().toLowerCase();
-            
-            // UPDATE - Department Name (renaming target)
-            if (!detectedDeptUpdateName && (
-                clean.includes('update - department name') ||
-                clean.includes('update - dept name') ||
-                clean.includes('update department name') ||
-                clean.includes('update dept name') ||
-                clean.includes('new department name') ||
-                clean.includes('new dept name') ||
-                clean === 'update - department' ||
-                clean === 'new department'
-            )) {
-                detectedDeptUpdateName = h;
-            }
+        setPosNameColumn(mapped.posNameColumn);
+        setPosUpdateNameColumn(mapped.posUpdateNameColumn);
+        setPosDeptColumn(mapped.posDeptColumn);
+        setPosSectionColumn(mapped.posSectionColumn);
+        setPosGroupColumn(mapped.posGroupColumn);
+        setPosColorColumn(mapped.posColorColumn);
+        setPosValidFromColumn(mapped.posValidFromColumn);
+        setPosValidToColumn(mapped.posValidToColumn);
+        setPosSkillsColumn(mapped.posSkillsColumn);
+        setPosPayrollColumn(mapped.posPayrollColumn);
+        setPosRevenueUnitColumn(mapped.posRevenueUnitColumn);
 
-            // UPDATE - Department Number / Department Number
-            if (!detectedDeptNum && (
-                clean.includes('update - department number') ||
-                clean.includes('update - dept number') ||
-                clean.includes('update department number') ||
-                clean.includes('update dept number') ||
-                clean.includes('department number') || 
-                clean.includes('dept number')
-            )) {
-                detectedDeptNum = h;
+        const nextSources: Partial<Record<MappingFieldKey, 'auto' | 'manual'>> = {};
+        (Object.keys(mapped) as MappingFieldKey[]).forEach((key) => {
+            if (mapped[key]) {
+                nextSources[key] = 'auto';
             }
+        });
+        setMappingSources(nextSources);
+    };
 
-            // Current / Identifier Department Name
-            if (!detectedDept && 
-                !clean.includes('update') && 
-                !clean.includes('new') && 
-                !clean.includes('section') && 
-                !clean.includes('position') && 
-                (
-                    clean === 'departments' || 
-                    clean === 'department' || 
-                    clean === 'dept' || 
-                    clean === 'department name' || 
-                    clean === 'dept name' || 
-                    clean === 'current department' ||
-                    clean === 'current department name' ||
-                    clean === 'afdeling'
-                )
-            ) {
-                detectedDept = h;
+    const handleManualMappingChange = (
+        field: MappingFieldKey,
+        value: string,
+        setter: React.Dispatch<React.SetStateAction<string>>
+    ) => {
+        setter(value);
+        setMappingSources((prev) => {
+            const next = { ...prev };
+            if (value) {
+                next[field] = 'manual';
+            } else {
+                delete next[field];
             }
+            return next;
+        });
+    };
 
-            if (!detectedGroup && (clean.includes('employee group') || clean === 'employee groups' || clean === 'role' || clean === 'stilling')) {
-                detectedGroup = h;
-            }
-            if (!detectedWageType && (clean.includes('wage type') || clean.includes('default wage type'))) {
-                detectedWageType = h;
-            }
-            if (!detectedRate && !clean.includes('wage type') && (
-                clean === 'rate' || 
-                clean === 'hourly rate' || 
-                clean === 'shift rate' || 
-                clean === 'group: default rate' || 
-                clean === 'default rate' || 
-                clean.includes('default rate')
-            )) {
-                detectedRate = h;
-            }
-            if (!detectedSalCode && (
-                clean === 'salary code' || 
-                clean === 'salarycode' || 
-                clean === 'group: salary code' || 
-                (clean.includes('salary code') && !clean.includes('2'))
-            )) {
-                detectedSalCode = h;
-            }
-            if (!detectedSalCode2 && (
-                clean.includes('salary code 2')
-            )) {
-                detectedSalCode2 = h;
-            }
-
-            if (!detSkillName && (clean.includes('skill: name') || clean === 'skills' || clean === 'skill' || clean === 'skill name')) detSkillName = h;
-            if (!detSkillDesc && clean.includes('skill: description')) detSkillDesc = h;
-
-            // Section Column detection
-            if (!detSectionUpdateName && (
-                clean.includes('update - section name') ||
-                clean.includes('update section name') ||
-                clean.includes('new section name') ||
-                clean === 'update - section'
-            )) {
-                detSectionUpdateName = h;
-            }
-
-            if (!detSectionName && (
-                clean.includes('section: name') ||
-                clean === 'section name' ||
-                clean === 'section' ||
-                clean === 'sections'
-            ) && !clean.includes('position') && !clean.includes('update')) {
-                detSectionName = h;
-            }
-
-            if (!detSectionDept && (
-                clean.includes('section: department') ||
-                clean.includes('section: dept') ||
-                clean === 'section department' ||
-                clean === 'section dept'
-            )) {
-                detSectionDept = h;
-            }
-
-            if (!detSectionColor && (
-                clean.includes('section: color') ||
-                clean === 'section color' ||
-                clean.includes('section color hex') ||
-                clean === 'section color hex # (optional)'
-            )) {
-                detSectionColor = h;
-            }
-
-            // Position Column detection
-            if (!detPosUpdateName && (
-                clean.includes('update - position name') ||
-                clean.includes('update - pos name') ||
-                clean.includes('update position name') ||
-                clean.includes('update pos name') ||
-                clean.includes('new position name') ||
-                clean.includes('new pos name') ||
-                clean === 'update - position' ||
-                clean === 'new position'
-            )) {
-                detPosUpdateName = h;
-            }
-
-            if (!detPosName && !clean.includes('update') && !clean.includes('new') && (
-                clean.includes('position: name') ||
-                clean === 'positions' ||
-                clean === 'position' ||
-                clean === 'position name' ||
-                clean === 'pos name'
-            )) {
-                detPosName = h;
-            }
-
-            if (!detPosDept && (
-                clean.includes('position: department') ||
-                clean.includes('position: dept') ||
-                clean === 'position department' ||
-                clean === 'position dept'
-            )) {
-                detPosDept = h;
-            }
-
-            if (!detPosSection && (
-                clean.includes('position: section') ||
-                clean === 'position section'
-            )) {
-                detPosSection = h;
-            }
-
-            if (!detPosGroup && (
-                clean.includes('position: employee group') ||
-                clean === 'position employee group' ||
-                clean === 'position group'
-            )) {
-                detPosGroup = h;
-            }
-
-            if (!detPosColor && (
-                clean.includes('position: color') ||
-                clean === 'position color' ||
-                clean.includes('position color hex') ||
-                clean.includes('pos. color') ||
-                clean.includes('pos color')
-            )) {
-                detPosColor = h;
-            }
-
-            if (!detPosValidFrom && (
-                clean.includes('position: valid from') ||
-                clean.includes('position valid from') ||
-                clean.includes('pos. valid from') ||
-                clean.includes('pos valid from')
-            )) {
-                detPosValidFrom = h;
-            }
-
-            if (!detPosValidTo && (
-                clean.includes('position: valid to') ||
-                clean.includes('position valid to') ||
-                clean.includes('pos. valid to') ||
-                clean.includes('pos valid to')
-            )) {
-                detPosValidTo = h;
-            }
-
-            if (!detPosSkills && (
-                clean.includes('position: skills') ||
-                clean.includes('position skills') ||
-                clean.includes('pos. skills') ||
-                clean.includes('pos skills')
-            )) {
-                detPosSkills = h;
-            }
-
-            if (!detPosPayroll && (
-                clean.includes('position: include in payroll') ||
-                clean.includes('include in payroll') ||
-                clean.includes('affect revenue') ||
-                clean.includes('affectrevenue') ||
-                clean.includes('pos. in payroll') ||
-                clean.includes('pos payroll')
-            )) {
-                detPosPayroll = h;
-            }
-
-            if (!detPosRevenueUnit && (
-                clean.includes('position: revenue unit') ||
-                clean.includes('position revenue unit') ||
-                clean.includes('pos. revenue unit') ||
-                clean.includes('pos. rev unit') ||
-                clean.includes('pos revenue unit')
-            )) {
-                detPosRevenueUnit = h;
-            }
+    const getMappingFieldContainerClass = (field: MappingFieldKey, value: string): string => {
+        if (!value) return 'p-3 rounded-xl border border-transparent transition-colors';
+        if (mappingSources[field] === 'manual') {
+            return 'p-3 rounded-xl border border-blue-300 bg-blue-50 transition-colors';
         }
+        return 'p-3 rounded-xl border border-yellow-300 bg-yellow-50 transition-colors';
+    };
 
-        setDeptColumn(detectedDept);
-        setDeptUpdateNameColumn(detectedDeptUpdateName);
-        setGroupColumn(detectedGroup);
-        setDeptNumberColumn(detectedDeptNum);
-        setWageTypeColumn(detectedWageType);
-        setRateColumn(detectedRate);
-        setSalaryCodeColumn(detectedSalCode);
-        setSalaryCode2Column(detectedSalCode2);
-
-        setSkillNameColumn(detSkillName);
-        setSkillDescColumn(detSkillDesc);
-
-        setSectionNameColumn(detSectionName);
-        setSectionDeptColumn(detSectionDept);
-        setSectionColorColumn(detSectionColor);
-        setSectionUpdateNameColumn(detSectionUpdateName);
-
-        setPosNameColumn(detPosName);
-        setPosUpdateNameColumn(detPosUpdateName);
-        setPosDeptColumn(detPosDept);
-        setPosSectionColumn(detPosSection);
-        setPosGroupColumn(detPosGroup);
-        setPosColorColumn(detPosColor);
-        setPosValidFromColumn(detPosValidFrom);
-        setPosValidToColumn(detPosValidTo);
-        setPosSkillsColumn(detPosSkills);
-        setPosPayrollColumn(detPosPayroll);
-        setPosRevenueUnitColumn(detPosRevenueUnit);
+    const getMappingSelectClass = (field: MappingFieldKey, value: string, focusRingClass: string): string => {
+        const base = `w-full p-2 border rounded-lg text-sm font-medium focus:ring-2 ${focusRingClass} transition-colors`;
+        if (!value) return `${base} bg-white border-gray-300`;
+        if (mappingSources[field] === 'manual') {
+            return `${base} bg-blue-100/60 border-blue-300 text-gray-900`;
+        }
+        return `${base} bg-yellow-100/70 border-yellow-300 text-gray-900`;
     };
 
     // --- Actions ---
@@ -672,15 +498,17 @@ export default function App() {
                 fetchSkills().catch(() => []),
                 fetchRevenueUnits().catch(() => [])
             ]);
-            const positions = await fetchPositions(skills).catch(() => []);
             const sections = await fetchAllSections(depts).catch(() => []);
+            const filteredSections = filterActiveSections(sections || [], depts);
+            const positions = await fetchPositions(skills, depts, filteredSections).catch(() => []);
+            const filteredPositions = filterActivePositions(positions || [], depts, filteredSections);
 
             setCurrentStructure({
                 departments: depts,
                 employeeGroups: groups,
                 skills: (skills || []).filter((s: any) => s.isActive !== false && s.IsActive !== false && s.isActive !== 'false' && s.IsActive !== 'false'),
-                positions: (positions || []).filter((p: any) => p.isActive !== false && p.IsActive !== false && p.isActive !== 'false' && p.IsActive !== 'false'),
-                sections: (sections || []).filter((s: any) => s.isActive !== false && s.IsActive !== false && s.isActive !== 'false' && s.IsActive !== 'false'),
+                positions: filteredPositions,
+                sections: filteredSections,
                 revenueUnits: revUnits
             });
             setPortalInfo(info);
@@ -736,16 +564,40 @@ export default function App() {
                 fetchSkills().catch(() => []),
                 fetchRevenueUnits().catch(() => [])
             ]);
-            const positions = await fetchPositions(skills).catch(() => []);
             const sections = await fetchAllSections(depts).catch(() => []);
+            const filteredSections = filterActiveSections(sections || [], depts);
+            const positions = await fetchPositions(skills, depts, filteredSections).catch(() => []);
+            const filteredPositions = filterActivePositions(positions || [], depts, filteredSections);
+
             setCurrentStructure({
                 departments: depts,
                 employeeGroups: groups,
                 skills: (skills || []).filter((s: any) => s.isActive !== false && s.IsActive !== false && s.isActive !== 'false' && s.IsActive !== 'false'),
-                positions: (positions || []).filter((p: any) => p.isActive !== false && p.IsActive !== false && p.isActive !== 'false' && p.IsActive !== 'false'),
-                sections: (sections || []).filter((s: any) => s.isActive !== false && s.IsActive !== false && s.isActive !== 'false' && s.IsActive !== 'false'),
+                positions: filteredPositions,
+                sections: filteredSections,
                 revenueUnits: revUnits
             });
+
+            // Prune any stale selections or department filters referencing inactive/removed departments
+            const activeDeptIdSet = new Set(depts.map(d => d.id));
+            const activeSecIdSet = new Set(filteredSections.map(s => s.id));
+            const activePosIdSet = new Set(filteredPositions.map(p => p.id));
+            setDeleteSelectedDepts(prev => new Set([...prev].filter(id => activeDeptIdSet.has(id))));
+            setDeleteSelectedSections(prev => new Set([...prev].filter(id => activeSecIdSet.has(id))));
+            setDeleteSelectedPositions(prev => new Set([...prev].filter(id => activePosIdSet.has(id))));
+            if (previewSectionDeptId && previewSectionDeptId !== 'all' && !activeDeptIdSet.has(Number(previewSectionDeptId))) {
+                setPreviewSectionDeptId('');
+            }
+            if (previewPositionDeptId && previewPositionDeptId !== 'all' && !activeDeptIdSet.has(Number(previewPositionDeptId))) {
+                setPreviewPositionDeptId('');
+            }
+            if (selectListSectionDeptId && selectListSectionDeptId !== 'all' && !activeDeptIdSet.has(Number(selectListSectionDeptId))) {
+                setSelectListSectionDeptId('all');
+            }
+            if (selectListPositionDeptId && selectListPositionDeptId !== 'all' && !activeDeptIdSet.has(Number(selectListPositionDeptId))) {
+                setSelectListPositionDeptId('all');
+            }
+
             setPortalInfo(info);
             if (info?.name) setPortalName(info.name);
         } catch (error) {
@@ -913,7 +765,6 @@ export default function App() {
             cellStyles.push({ r: currentRow, c: 2, s: colHeaderStyle });
             currentRow++;
 
-            const activeSections = (currentStructure.sections || []).filter(s => s.isActive !== false && (s as any).IsActive !== false && (s as any).isActive !== 'false' && (s as any).IsActive !== 'false');
             if (activeSections.length > 0) {
                 const deptMap = new Map<number, string>(currentStructure.departments.map(d => [d.id, d.name]));
                 activeSections.forEach(sec => {
@@ -951,7 +802,6 @@ export default function App() {
             cellStyles.push({ r: currentRow, c: 2, s: colHeaderStyle });
             currentRow++;
 
-            const activePositions = (currentStructure.positions || []).filter(p => p.isActive !== false && (p as any).IsActive !== false && (p as any).isActive !== 'false' && (p as any).IsActive !== 'false');
             if (activePositions.length > 0) {
                 const deptMap = new Map<number, string>(currentStructure.departments.map(d => [d.id, d.name]));
                 const groupMap = new Map<number, string>(currentStructure.employeeGroups.map(g => [g.id, g.name]));
@@ -963,8 +813,8 @@ export default function App() {
                     else if (pos.departmentId) details.push(`Dept ID: ${pos.departmentId}`);
                     if (groupName) details.push(`Group: ${groupName}`);
                     else if (pos.employeeGroupId) details.push(`Group ID: ${pos.employeeGroupId}`);
-                    if (pos.sectionId && currentStructure.sections) {
-                        const sec = currentStructure.sections.find(s => s.id === pos.sectionId);
+                    if (pos.sectionId) {
+                        const sec = activeSections.find(s => s.id === pos.sectionId);
                         if (sec) details.push(`Section: ${sec.name}`);
                     }
                     if (pos.revenueUnitId && currentStructure.revenueUnits) {
@@ -1111,10 +961,7 @@ export default function App() {
             }
         }
 
-        const activeSections = (currentStructure.sections || []).filter(s => s.isActive !== false && (s as any).IsActive !== false && (s as any).isActive !== 'false' && (s as any).IsActive !== 'false');
-        const activePositions = (currentStructure.positions || []).filter(p => p.isActive !== false && (p as any).IsActive !== false && (p as any).isActive !== 'false' && (p as any).IsActive !== 'false');
-
-        // Prepare rows based on chosen options
+        // Prepare rows based on chosen options (using activeSections & activePositions filtered by active departments)
         const maxLen = Math.max(
             includeDepartments ? currentStructure.departments.length : 0,
             includeEmployeeGroups ? currentStructure.employeeGroups.length : 0,
@@ -1411,6 +1258,7 @@ export default function App() {
     // Step 2: File Upload Parsing
     const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
+        e.target.value = '';
         if (!file) return;
 
         setUploadedFileName(file.name);
@@ -1855,16 +1703,16 @@ export default function App() {
             ) : undefined;
             const deptBeingCreated = secData.departmentName ? newDeptsMap.has(secData.departmentName.toLowerCase()) : false;
 
-            let existingSec = (currentStructure.sections || []).find(s => {
+            let existingSec = activeSections.find(s => {
                 const matchesName = s.name.trim().toLowerCase() === secData.name.toLowerCase();
                 if (!matchesName) return false;
                 if (matchedDept && s.departmentId === matchedDept.id) return true;
                 return false;
             });
 
-            // If not found yet and department wasn't specified (or didn't match), check if there is a matching section by name
-            if (!existingSec) {
-                const candidateSecs = (currentStructure.sections || []).filter(s => 
+            // If not found yet and department wasn't specified, check if there is a single matching active section by name
+            if (!existingSec && !secData.departmentName) {
+                const candidateSecs = activeSections.filter(s => 
                     s.name.trim().toLowerCase() === secData.name.toLowerCase()
                 );
                 if (candidateSecs.length === 1) {
@@ -1976,10 +1824,7 @@ export default function App() {
                             departmentName: matchedDept ? matchedDept.name : secData.departmentName,
                             departmentId: matchedDept?.id,
                             color: secData.color || null
-                        },
-                        resultMessage: !matchedDept && !deptBeingCreated 
-                            ? `Warning: Department '${secData.departmentName}' not found in Planday` 
-                            : undefined
+                        }
                     });
                 }
             }
@@ -1998,7 +1843,7 @@ export default function App() {
         newPositionsList.forEach(pos => {
             if (appMode === 'update') {
                 let matchedPos: Position | undefined = undefined;
-                let candidatePositions = currentStructure.positions || [];
+                let candidatePositions = activePositions;
 
                 if (pos.departmentName) {
                     const matchedDept = currentStructure.departments.find(d => 
@@ -2007,6 +1852,8 @@ export default function App() {
                     );
                     if (matchedDept) {
                         candidatePositions = candidatePositions.filter(p => p.departmentId === matchedDept.id);
+                    } else {
+                        candidatePositions = [];
                     }
                 }
 
@@ -2025,8 +1872,8 @@ export default function App() {
 
                 matchedPos = candidatePositions.find(p => p.name.trim().toLowerCase() === pos.name.toLowerCase());
 
-                if (!matchedPos) {
-                    matchedPos = (currentStructure.positions || []).find(p => p.name.trim().toLowerCase() === pos.name.toLowerCase());
+                if (!matchedPos && !pos.departmentName) {
+                    matchedPos = activePositions.find(p => p.name.trim().toLowerCase() === pos.name.toLowerCase());
                 }
 
                 if (!matchedPos) {
@@ -2060,10 +1907,10 @@ export default function App() {
                 if (isPosSectionMapped) {
                     if (pos.sectionName) {
                         targetSectionName = pos.sectionName;
-                        const matchedSec = (currentStructure.sections || []).find(s => 
+                        const matchedSec = activeSections.find(s => 
                             s.name.trim().toLowerCase() === pos.sectionName.toLowerCase() &&
                             (!matchedPos?.departmentId || s.departmentId === matchedPos.departmentId)
-                        ) || (currentStructure.sections || []).find(s => s.name.trim().toLowerCase() === pos.sectionName.toLowerCase());
+                        ) || activeSections.find(s => s.name.trim().toLowerCase() === pos.sectionName.toLowerCase());
                         payload.sectionId = matchedSec ? matchedSec.id : null;
                     } else {
                         payload.sectionId = null;
@@ -2157,9 +2004,9 @@ export default function App() {
                     resultMessage: changes.length > 0 ? changes.join(', ') : 'Update scheduled'
                 });
             } else {
-                // Import mode: check if position already exists in this Department & Employee Group
+                // Import mode: check if position already exists in this active Department & Employee Group
                 let matchedPos: Position | undefined = undefined;
-                let candidatePositions = currentStructure.positions || [];
+                let candidatePositions = activePositions;
 
                 if (pos.departmentName) {
                     const matchedDept = currentStructure.departments.find(d => 
@@ -2168,6 +2015,8 @@ export default function App() {
                     );
                     if (matchedDept) {
                         candidatePositions = candidatePositions.filter(p => p.departmentId === matchedDept.id);
+                    } else {
+                        candidatePositions = [];
                     }
                 }
 
@@ -2204,10 +2053,10 @@ export default function App() {
                     if (isPosSectionMapped) {
                         if (pos.sectionName) {
                             targetSectionName = pos.sectionName;
-                            const matchedSec = (currentStructure.sections || []).find(s => 
+                            const matchedSec = activeSections.find(s => 
                                 s.name.trim().toLowerCase() === pos.sectionName.toLowerCase() &&
                                 (!matchedPos?.departmentId || s.departmentId === matchedPos.departmentId)
-                            ) || (currentStructure.sections || []).find(s => s.name.trim().toLowerCase() === pos.sectionName.toLowerCase());
+                            ) || activeSections.find(s => s.name.trim().toLowerCase() === pos.sectionName.toLowerCase());
                             payload.sectionId = matchedSec ? matchedSec.id : null;
                         } else {
                             payload.sectionId = null;
@@ -2341,8 +2190,20 @@ export default function App() {
 
         items.sort((a, b) => (TYPE_ORDER[a.type] || 99) - (TYPE_ORDER[b.type] || 99));
 
+        const initialValidation = validateReviewItems(items, currentStructure, activeSections, appMode);
         setReviewItems(items);
         setValidationWarnings(warnings);
+        setReviewTab('all');
+        setReviewPage(1);
+        setBulkCurrentValue('');
+        setBulkNewValue('');
+        setBulkOnlyFiltered(false);
+        setBulkCustomSelections({});
+        setOriginalInvalidValues({});
+        setResolvedInSessionRows(new Set());
+        setValidationResolutionNote('');
+        setRequiresRevalidation(appMode !== 'delete' && initialValidation.errors.length > 0);
+        setRevalidatedCleanBanner(false);
         setStep(3); // Always go to Review from Mapping
         window.scrollTo({ top: 0, behavior: 'smooth' });
     };
@@ -2379,7 +2240,7 @@ export default function App() {
                     });
                 }
             });
-            (currentStructure.sections || []).forEach(s => {
+            activeSections.forEach(s => {
                 if (deleteSelectedSections.has(s.id)) {
                     const dept = currentStructure.departments.find(d => d.id === s.departmentId);
                     items.push({ 
@@ -2398,7 +2259,7 @@ export default function App() {
                     });
                 }
             });
-            (currentStructure.positions || []).forEach(p => {
+            activePositions.forEach(p => {
                 if (deleteSelectedPositions.has(p.id)) {
                     const dept = currentStructure.departments.find(d => d.id === p.departmentId);
                     const group = currentStructure.employeeGroups.find(g => g.id === p.employeeGroupId);
@@ -2517,7 +2378,7 @@ export default function App() {
             sEntries.forEach(entry => {
                 const sNameLower = entry.name.toLowerCase();
                 const dNameLower = (entry.dept || '').toLowerCase();
-                const matched = (currentStructure.sections || []).filter(s => {
+                const matched = activeSections.filter(s => {
                     if (s.name.trim().toLowerCase() !== sNameLower) return false;
                     if (dNameLower) {
                         const d = currentStructure.departments.find(dept => dept.id === s.departmentId);
@@ -2577,7 +2438,7 @@ export default function App() {
                 const dNameLower = (entry.dept || '').toLowerCase();
                 const gNameLower = (entry.group || '').toLowerCase();
 
-                const matched = (currentStructure.positions || []).filter(p => {
+                const matched = activePositions.filter(p => {
                     if (p.name.trim().toLowerCase() !== pNameLower) return false;
                     if (dNameLower) {
                         const d = currentStructure.departments.find(dept => dept.id === p.departmentId);
@@ -2631,7 +2492,19 @@ export default function App() {
             });
         }
         items.sort((a, b) => (TYPE_ORDER[a.type] || 99) - (TYPE_ORDER[b.type] || 99));
+        const initialValidation = validateReviewItems(items, currentStructure, activeSections, appMode);
         setReviewItems(items);
+        setReviewTab('all');
+        setReviewPage(1);
+        setBulkCurrentValue('');
+        setBulkNewValue('');
+        setBulkOnlyFiltered(false);
+        setBulkCustomSelections({});
+        setOriginalInvalidValues({});
+        setResolvedInSessionRows(new Set());
+        setValidationResolutionNote('');
+        setRequiresRevalidation(appMode !== 'delete' && initialValidation.errors.length > 0);
+        setRevalidatedCleanBanner(false);
         setStep(appMode === 'update' && deleteInputMethod !== 'file' ? 2 : 3); // Config or Review
         if (appMode !== 'update' || deleteInputMethod === 'file') {
             window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2646,7 +2519,7 @@ export default function App() {
         if (newItemType === 'section') {
             const deptId = typeof newItemDeptId === 'number' ? newItemDeptId : (currentStructure.departments[0]?.id || 0);
             const dept = currentStructure.departments.find(d => d.id === deptId);
-            const existingSec = (currentStructure.sections || []).find(s => 
+            const existingSec = activeSections.find(s => 
                 s.name.trim().toLowerCase() === cleanName.toLowerCase() && s.departmentId === deptId
             );
             const isDup = !!existingSec;
@@ -2731,6 +2604,28 @@ export default function App() {
     // Remove item from Review
     const handleRemoveReviewItem = (index: number) => {
         setReviewItems(prev => prev.filter((_, i) => i !== index));
+        setResolvedInSessionRows((prev: Set<number>) => {
+            if (prev.size === 0) return prev;
+            const next = new Set<number>();
+            prev.forEach(rowIdx => {
+                if (rowIdx < index) next.add(rowIdx);
+                else if (rowIdx > index) next.add(rowIdx - 1);
+            });
+            return next;
+        });
+        setOriginalInvalidValues((prev: Record<string, string>) => {
+            if (Object.keys(prev).length === 0) return prev;
+            const next: Record<string, string> = {};
+            Object.entries(prev).forEach(([key, val]) => {
+                const sepIdx = key.indexOf('::');
+                if (sepIdx === -1) return;
+                const rowIdx = Number(key.slice(0, sepIdx));
+                const fieldKey = key.slice(sepIdx + 2);
+                if (rowIdx < index) next[`${rowIdx}::${fieldKey}`] = String(val);
+                else if (rowIdx > index) next[`${rowIdx - 1}::${fieldKey}`] = String(val);
+            });
+            return next;
+        });
     };
 
     // Step 4 -> 5: Execute Import API Calls
@@ -2772,7 +2667,7 @@ export default function App() {
                     if (item.type === 'section') {
                         let deptId = item.updatePayload?.departmentId;
                         if (!deptId) {
-                            const sec = (currentStructure.sections || []).find(s => s.id === item.id);
+                            const sec = activeSections.find(s => s.id === item.id);
                             deptId = sec?.departmentId;
                         }
                         if (!deptId && item.updatePayload?.departmentName) {
@@ -2810,31 +2705,54 @@ export default function App() {
             successfullyDeletedSectionIds.size > 0 || 
             successfullyDeletedPositionIds.size > 0 || 
             successfullyDeletedSkillIds.size > 0) {
-            setCurrentStructure(prev => ({
-                ...prev,
-                departments: prev.departments.filter(d => !successfullyDeletedDeptIds.has(d.id)),
-                employeeGroups: prev.employeeGroups.filter(g => !successfullyDeletedGroupIds.has(g.id)),
-                sections: (prev.sections || []).filter(s => !successfullyDeletedSectionIds.has(s.id)),
-                skills: prev.skills.filter(s => !successfullyDeletedSkillIds.has(s.id)),
-                positions: prev.positions
-                    .filter(p => !successfullyDeletedPositionIds.has(p.id))
-                    .map(p => ({
-                        ...p,
-                        skillIds: (p.skillIds || []).filter(id => !successfullyDeletedSkillIds.has(id))
-                    }))
-            }));
+            const remainingDeptsSnapshot = currentStructure.departments.filter(d => !successfullyDeletedDeptIds.has(d.id));
+            const remainingSectionsSnapshot = filterActiveSections(
+                (currentStructure.sections || []).filter(s => !successfullyDeletedSectionIds.has(s.id)),
+                remainingDeptsSnapshot
+            );
+            const remainingPositionsSnapshot = filterActivePositions(
+                currentStructure.positions.filter(p => !successfullyDeletedPositionIds.has(p.id)),
+                remainingDeptsSnapshot,
+                remainingSectionsSnapshot
+            );
+            const remainingSecIdSet = new Set(remainingSectionsSnapshot.map(s => s.id));
+            const remainingPosIdSet = new Set(remainingPositionsSnapshot.map(p => p.id));
+
+            setCurrentStructure(prev => {
+                const nextDepts = prev.departments.filter(d => !successfullyDeletedDeptIds.has(d.id));
+                const nextSections = filterActiveSections(
+                    (prev.sections || []).filter(s => !successfullyDeletedSectionIds.has(s.id)),
+                    nextDepts
+                );
+                const nextPositions = filterActivePositions(
+                    prev.positions
+                        .filter(p => !successfullyDeletedPositionIds.has(p.id))
+                        .map(p => ({
+                            ...p,
+                            skillIds: (p.skillIds || []).filter(id => !successfullyDeletedSkillIds.has(id))
+                        })),
+                    nextDepts,
+                    nextSections
+                );
+                return {
+                    ...prev,
+                    departments: nextDepts,
+                    employeeGroups: prev.employeeGroups.filter(g => !successfullyDeletedGroupIds.has(g.id)),
+                    sections: nextSections,
+                    skills: prev.skills.filter(s => !successfullyDeletedSkillIds.has(s.id)),
+                    positions: nextPositions
+                };
+            });
             setDeleteSelectedDepts(prev => { const s = new Set(prev); successfullyDeletedDeptIds.forEach(id => s.delete(id)); return s; });
             setDeleteSelectedGroups(prev => { const s = new Set(prev); successfullyDeletedGroupIds.forEach(id => s.delete(id)); return s; });
-            setDeleteSelectedSections(prev => { const s = new Set(prev); successfullyDeletedSectionIds.forEach(id => s.delete(id)); return s; });
-            setDeleteSelectedPositions(prev => { const s = new Set(prev); successfullyDeletedPositionIds.forEach(id => s.delete(id)); return s; });
+            setDeleteSelectedSections(prev => new Set([...prev].filter(id => !successfullyDeletedSectionIds.has(id) && remainingSecIdSet.has(id))));
+            setDeleteSelectedPositions(prev => new Set([...prev].filter(id => !successfullyDeletedPositionIds.has(id) && remainingPosIdSet.has(id))));
             setDeleteSelectedSkills(prev => { const s = new Set(prev); successfullyDeletedSkillIds.forEach(id => s.delete(id)); return s; });
         }
 
         // 2. Process Creations
-        // Order: Departments -> Employee Groups -> Sections -> Positions -> Skills
-        const creationOrder = ['department', 'employee_group', 'section', 'position', 'skill'];
-        
-        for (const type of creationOrder) {
+        // Order: Departments -> Employee Groups -> Skills -> Sections -> Positions
+        for (const type of EXECUTION_ORDER) {
             for (let i = 0; i < updatedItems.length; i++) {
                 const item = updatedItems[i];
                 if (item.action === 'create' && item.type === type) {
@@ -2892,8 +2810,14 @@ export default function App() {
                                     fetchRevenueUnits()
                                 ]);
                                 
-                                const deptMatch = currentDepts.find(d => d.name.toLowerCase() === posPayload.departmentName?.toLowerCase());
-                                const groupMatch = currentGroups.find(g => g.name.toLowerCase() === posPayload.employeeGroupName?.toLowerCase());
+                                const deptMatch = currentDepts.find(d =>
+                                    d.name.trim().toLowerCase() === posPayload.departmentName?.trim().toLowerCase() ||
+                                    String(d.id) === posPayload.departmentName?.trim()
+                                );
+                                const groupMatch = currentGroups.find(g =>
+                                    g.name.trim().toLowerCase() === posPayload.employeeGroupName?.trim().toLowerCase() ||
+                                    String(g.id) === posPayload.employeeGroupName?.trim()
+                                );
                                 
                                 if (!deptMatch) throw new Error(`Department '${posPayload.departmentName}' not found`);
                                 if (!groupMatch) throw new Error(`Employee Group '${posPayload.employeeGroupName}' not found`);
@@ -2911,11 +2835,21 @@ export default function App() {
                                 // Map sectionId if provided
                                 if (posPayload.sectionName) {
                                     const sNameLower = posPayload.sectionName.trim().toLowerCase();
-                                    const existingSec = (currentStructure.sections || []).find(s => s.name.trim().toLowerCase() === sNameLower && s.departmentId === deptMatch.id);
+                                    const existingSec = activeSections.find(s => s.name.trim().toLowerCase() === sNameLower && s.departmentId === deptMatch.id);
                                     if (existingSec) {
                                         apiPayload.sectionId = existingSec.id;
                                     } else {
-                                        const newlyCreatedSec = updatedItems.find(it => it.type === 'section' && it.name.trim().toLowerCase() === sNameLower && it.createdId);
+                                        const newlyCreatedSec =
+                                            updatedItems.find(it =>
+                                                it.type === 'section' &&
+                                                it.name.trim().toLowerCase() === sNameLower &&
+                                                it.createdId &&
+                                                (
+                                                    it.updatePayload?.departmentId === deptMatch.id ||
+                                                    String(it.updatePayload?.departmentName || '').trim().toLowerCase() === deptMatch.name.trim().toLowerCase()
+                                                )
+                                            ) ||
+                                            updatedItems.find(it => it.type === 'section' && it.name.trim().toLowerCase() === sNameLower && it.createdId);
                                         if (newlyCreatedSec && newlyCreatedSec.createdId) {
                                             apiPayload.sectionId = newlyCreatedSec.createdId;
                                         }
@@ -2923,9 +2857,19 @@ export default function App() {
                                 }
 
                                 if (posPayload.skills) {
-                                    const skillNames = posPayload.skills.split(',').map((s: string) => s.trim().toLowerCase());
-                                    const skillIds = currentSkills.filter(s => skillNames.includes(s.name.toLowerCase())).map(s => s.id);
-                                    if (skillIds.length > 0) apiPayload.skillIds = skillIds;
+                                    const skillNames = posPayload.skills.split(',').map((s: string) => s.trim().toLowerCase()).filter(Boolean);
+                                    const matchedSkillIds = new Set<number>();
+                                    currentSkills.forEach(s => {
+                                        if (skillNames.includes(s.name.toLowerCase()) || skillNames.includes(String(s.id))) {
+                                            matchedSkillIds.add(s.id);
+                                        }
+                                    });
+                                    updatedItems.forEach(it => {
+                                        if (it.type === 'skill' && it.createdId && skillNames.includes(it.name.trim().toLowerCase())) {
+                                            matchedSkillIds.add(it.createdId);
+                                        }
+                                    });
+                                    if (matchedSkillIds.size > 0) apiPayload.skillIds = Array.from(matchedSkillIds);
                                 }
 
                                 if (posPayload.revenueUnitName) {
@@ -2992,29 +2936,37 @@ export default function App() {
         }
 
         // 3. Process Updates
-        for (let i = 0; i < updatedItems.length; i++) {
-            const item = updatedItems[i];
-            if (item.action === 'update' && item.id) {
-                processedCount++;
-                item.status = 'processing';
-                setReviewItems([...updatedItems]);
-                setExecutionProgress({
-                    current: processedCount,
-                    total: totalOps,
-                    label: `Updating ${item.type === 'department' ? 'Department' : item.type === 'section' ? 'Section' : item.type === 'position' ? 'Position' : item.type === 'skill' ? 'Skill' : 'Employee Group'} "${item.name}"...`
-                });
+        // Order: Departments -> Employee Groups -> Skills -> Sections -> Positions
+        for (const type of EXECUTION_ORDER) {
+            for (let i = 0; i < updatedItems.length; i++) {
+                const item = updatedItems[i];
+                if (item.action === 'update' && item.type === type && item.id) {
+                    processedCount++;
+                    item.status = 'processing';
+                    setReviewItems([...updatedItems]);
+                    setExecutionProgress({
+                        current: processedCount,
+                        total: totalOps,
+                        label: `Updating ${item.type === 'department' ? 'Department' : item.type === 'section' ? 'Section' : item.type === 'position' ? 'Position' : item.type === 'skill' ? 'Skill' : 'Employee Group'} "${item.name}"...`
+                    });
 
-                try {
-                    if (item.type === 'section') {
-                        const existingSec = (currentStructure.sections || []).find(s => s.id === item.id);
-                        const originalName = existingSec?.name || item.name;
-                        const originalColor = existingSec?.color || null;
-                        let deptId = item.updatePayload?.departmentId || existingSec?.departmentId;
-                        if (!deptId && item.updatePayload?.departmentName) {
-                            const d = currentStructure.departments.find(dept => dept.name.toLowerCase() === item.updatePayload.departmentName.toLowerCase());
-                            if (d) deptId = d.id;
-                        }
-                        if (!deptId) throw new Error('Missing department ID for section update');
+                    try {
+                        if (item.type === 'section') {
+                            const existingSec = activeSections.find(s => s.id === item.id);
+                            const originalName = existingSec?.name || item.name;
+                            const originalColor = existingSec?.color || null;
+                            let deptId = item.updatePayload?.departmentId || existingSec?.departmentId;
+                            if (!deptId && item.updatePayload?.departmentName) {
+                                const dNameLower = item.updatePayload.departmentName.trim().toLowerCase();
+                                const d = currentStructure.departments.find(dept => dept.name.trim().toLowerCase() === dNameLower);
+                                if (d) {
+                                    deptId = d.id;
+                                } else {
+                                    const newlyCreatedDept = updatedItems.find(it => it.type === 'department' && it.name.trim().toLowerCase() === dNameLower && it.createdId);
+                                    if (newlyCreatedDept?.createdId) deptId = newlyCreatedDept.createdId;
+                                }
+                            }
+                            if (!deptId) throw new Error('Missing department ID for section update');
 
                         const targetName = (item.updatePayload?.name !== undefined && item.updatePayload?.name !== null && String(item.updatePayload.name).trim() !== '') 
                             ? String(item.updatePayload.name).trim() 
@@ -3073,7 +3025,7 @@ export default function App() {
                             item.resultMessage = 'No changes detected (Name and Number already match Planday)';
                         }
                     } else if (item.type === 'position') {
-                        const existingPos = (currentStructure.positions || []).find(p => p.id === item.id);
+                        const existingPos = activePositions.find(p => p.id === item.id);
                         const originalName = existingPos?.name || item.name;
                         const targetName = (item.updatePayload?.name !== undefined && String(item.updatePayload.name).trim() !== '') 
                             ? String(item.updatePayload.name).trim() 
@@ -3091,7 +3043,33 @@ export default function App() {
                         };
 
                         if (item.updatePayload?.sectionId !== undefined) {
-                            updateBody.sectionId = item.updatePayload.sectionId;
+                            let resolvedSectionId = item.updatePayload.sectionId;
+                            if (resolvedSectionId === null && item.updatePayload?.sectionName) {
+                                const sNameLower = String(item.updatePayload.sectionName).trim().toLowerCase();
+                                const targetDeptId = existingPos?.departmentId ?? item.updatePayload?.departmentId;
+                                const matchedActiveSec = activeSections.find(s =>
+                                    s.name.trim().toLowerCase() === sNameLower &&
+                                    (!targetDeptId || s.departmentId === targetDeptId)
+                                ) || activeSections.find(s => s.name.trim().toLowerCase() === sNameLower);
+                                if (matchedActiveSec) {
+                                    resolvedSectionId = matchedActiveSec.id;
+                                } else {
+                                    const newlyCreatedSec = updatedItems.find(it =>
+                                        it.type === 'section' &&
+                                        it.name.trim().toLowerCase() === sNameLower &&
+                                        it.createdId &&
+                                        (!targetDeptId || it.updatePayload?.departmentId === targetDeptId)
+                                    ) || updatedItems.find(it =>
+                                        it.type === 'section' &&
+                                        it.name.trim().toLowerCase() === sNameLower &&
+                                        it.createdId
+                                    );
+                                    if (newlyCreatedSec?.createdId) {
+                                        resolvedSectionId = newlyCreatedSec.createdId;
+                                    }
+                                }
+                            }
+                            updateBody.sectionId = resolvedSectionId;
                         }
                         if (item.updatePayload?.color !== undefined) {
                             updateBody.color = item.updatePayload.color ? String(item.updatePayload.color).trim() : null;
@@ -3103,7 +3081,21 @@ export default function App() {
                             updateBody.validTo = item.updatePayload.validTo || null;
                         }
                         if (item.updatePayload?.skillIds !== undefined) {
-                            updateBody.skillIds = Array.isArray(item.updatePayload.skillIds) ? item.updatePayload.skillIds : [];
+                            const mergedSkillIds = new Set<number>(
+                                Array.isArray(item.updatePayload.skillIds) ? item.updatePayload.skillIds : []
+                            );
+                            if (item.updatePayload?.skills && String(item.updatePayload.skills).trim()) {
+                                const skillTokens = String(item.updatePayload.skills)
+                                    .split(',')
+                                    .map((s: string) => s.trim().toLowerCase())
+                                    .filter(Boolean);
+                                updatedItems.forEach(it => {
+                                    if (it.type === 'skill' && it.createdId && skillTokens.includes(it.name.trim().toLowerCase())) {
+                                        mergedSkillIds.add(it.createdId);
+                                    }
+                                });
+                            }
+                            updateBody.skillIds = Array.from(mergedSkillIds);
                         }
                         if (item.updatePayload?.revenueUnitId !== undefined) {
                             updateBody.revenueUnitId = item.updatePayload.revenueUnitId;
@@ -3155,11 +3147,12 @@ export default function App() {
                             item.resultMessage = 'No updates configured';
                         }
                     }
-                } catch (err: any) {
-                    item.status = 'error';
-                    item.resultMessage = err.message || 'Failed to update';
+                    } catch (err: any) {
+                        item.status = 'error';
+                        item.resultMessage = err.message || 'Failed to update';
+                    }
+                    setReviewItems([...updatedItems]);
                 }
-                setReviewItems([...updatedItems]);
             }
         }
 
@@ -3174,16 +3167,37 @@ export default function App() {
                 fetchSkills().catch(() => []),
                 fetchRevenueUnits().catch(() => [])
             ]);
-            const positions = await fetchPositions(skills).catch(() => []);
             const sections = await fetchAllSections(depts).catch(() => []);
+            const filteredSections = filterActiveSections(sections || [], depts);
+            const positions = await fetchPositions(skills, depts, filteredSections).catch(() => []);
+            const filteredPositions = filterActivePositions(positions || [], depts, filteredSections);
             setCurrentStructure({ 
                 departments: depts, 
                 employeeGroups: groups, 
                 skills: (skills || []).filter((s: any) => s.isActive !== false && s.IsActive !== false && s.isActive !== 'false' && s.IsActive !== 'false'),
-                positions: (positions || []).filter((p: any) => p.isActive !== false && p.IsActive !== false && p.isActive !== 'false' && p.IsActive !== 'false'),
-                sections: (sections || []).filter((s: any) => s.isActive !== false && s.IsActive !== false && s.isActive !== 'false' && s.IsActive !== 'false'),
+                positions: filteredPositions,
+                sections: filteredSections,
                 revenueUnits: revUnits 
             });
+
+            const activeDeptIdSet = new Set(depts.map(d => d.id));
+            const activeSecIdSet = new Set(filteredSections.map(s => s.id));
+            const activePosIdSet = new Set(filteredPositions.map(p => p.id));
+            setDeleteSelectedDepts(prev => new Set([...prev].filter(id => activeDeptIdSet.has(id))));
+            setDeleteSelectedSections(prev => new Set([...prev].filter(id => activeSecIdSet.has(id))));
+            setDeleteSelectedPositions(prev => new Set([...prev].filter(id => activePosIdSet.has(id))));
+            if (previewSectionDeptId && previewSectionDeptId !== 'all' && !activeDeptIdSet.has(Number(previewSectionDeptId))) {
+                setPreviewSectionDeptId('');
+            }
+            if (previewPositionDeptId && previewPositionDeptId !== 'all' && !activeDeptIdSet.has(Number(previewPositionDeptId))) {
+                setPreviewPositionDeptId('');
+            }
+            if (selectListSectionDeptId && selectListSectionDeptId !== 'all' && !activeDeptIdSet.has(Number(selectListSectionDeptId))) {
+                setSelectListSectionDeptId('all');
+            }
+            if (selectListPositionDeptId && selectListPositionDeptId !== 'all' && !activeDeptIdSet.has(Number(selectListPositionDeptId))) {
+                setSelectListPositionDeptId('all');
+            }
         } catch { }
     };
 
@@ -3282,28 +3296,522 @@ export default function App() {
         XLSX.writeFile(wb, `Planday_Structure_Report_${new Date().toISOString().slice(0, 10)}.xlsx`);
     };
 
-    // Filter review items for table
+    // Live validation of Positions & Sections against both Portal and queued file items
+    const validationSummary: ValidationSummary = useMemo(
+        () => validateReviewItems(reviewItems, currentStructure, activeSections, appMode, originalInvalidValues),
+        [reviewItems, currentStructure, activeSections, appMode, originalInvalidValues]
+    );
+
+    useEffect(() => {
+        if (appMode !== 'delete' && validationSummary.errors.length > 0) {
+            setRequiresRevalidation(true);
+            setRevalidatedCleanBanner(false);
+        }
+    }, [appMode, validationSummary.errors.length]);
+
+    const validationGroupByKey = useMemo(() => {
+        const map = new Map<string, (typeof validationSummary.groupedErrors)[number]>();
+        for (const grp of validationSummary.groupedErrors) {
+            map.set(grp.groupKey, grp);
+        }
+        return map;
+    }, [validationSummary]);
+
+    const totalErrorCount = useMemo(
+        () =>
+            reviewItems.filter(
+                (item, idx) =>
+                    (validationSummary.errorsByIndex.get(idx)?.length || 0) > 0 ||
+                    item.status === 'error'
+            ).length,
+        [reviewItems, validationSummary]
+    );
+
+    // Valid target options from Portal + Queued Creations for inline & bulk editing
+    const availableTargetOptions = useMemo(() => {
+        const portalDeptNames = new Set(currentStructure.departments.map(d => d.name.trim().toLowerCase()));
+        const queuedDepts = reviewItems
+            .filter(it => it.type === 'department' && it.action === 'create' && !portalDeptNames.has(it.name.trim().toLowerCase()))
+            .map(it => ({ name: it.name.trim(), source: 'file' as const }));
+
+        const portalGroupNames = new Set(currentStructure.employeeGroups.map(g => g.name.trim().toLowerCase()));
+        const queuedGroups = reviewItems
+            .filter(it => it.type === 'employee_group' && it.action === 'create' && !portalGroupNames.has(it.name.trim().toLowerCase()))
+            .map(it => ({ name: it.name.trim(), source: 'file' as const }));
+
+        const deptNameById = new Map(currentStructure.departments.map(d => [d.id, d.name]));
+
+        const portalSections = activeSections.map(s => ({
+            id: s.id,
+            name: s.name.trim(),
+            departmentId: s.departmentId,
+            departmentName: deptNameById.get(s.departmentId) || `Dept #${s.departmentId}`,
+            source: 'portal' as const,
+        }));
+
+        const queuedSections = reviewItems
+            .filter(it => it.type === 'section' && it.action === 'create')
+            .map(it => ({
+                name: it.name.trim(),
+                departmentId: it.updatePayload?.departmentId as number | undefined,
+                departmentName: String(it.updatePayload?.departmentName || '').trim(),
+                source: 'file' as const,
+            }));
+
+        const portalRevenueUnits = (currentStructure.revenueUnits || []).map(r => ({
+            id: r.id,
+            name: r.name.trim(),
+            departmentId: r.departmentId,
+            departmentName: deptNameById.get(r.departmentId) || `Dept #${r.departmentId}`,
+        }));
+
+        return {
+            departments: [
+                ...currentStructure.departments.map(d => ({ id: d.id, name: d.name.trim(), source: 'portal' as const })),
+                ...queuedDepts,
+            ],
+            employeeGroups: [
+                ...currentStructure.employeeGroups.map(g => ({ id: g.id, name: g.name.trim(), source: 'portal' as const })),
+                ...queuedGroups,
+            ],
+            sections: [...portalSections, ...queuedSections],
+            revenueUnits: portalRevenueUnits,
+        };
+    }, [currentStructure, activeSections, reviewItems]);
+
+    const getPayloadFieldValue = (item: StructureReviewItem, fieldKey: ValidationFieldType): string => {
+        const payload = item.updatePayload || {};
+        if (fieldKey === 'department') return String(payload.departmentName || '').trim();
+        if (fieldKey === 'employeeGroup') return String(payload.employeeGroupName || '').trim();
+        if (fieldKey === 'section') return String(payload.sectionName || '').trim();
+        return String(payload.revenueUnitName || '').trim();
+    };
+
+    const applyFieldUpdateToPayload = (
+        item: StructureReviewItem,
+        field: ValidationFieldType,
+        rawNewValue: string
+    ): StructureReviewItem => {
+        const cleanVal = rawNewValue.trim();
+        const payload = { ...(item.updatePayload || {}) };
+
+        if (field === 'department') {
+            if (item.type !== 'section' && item.type !== 'position') return item;
+            const portalDept = currentStructure.departments.find(
+                d => d.name.trim().toLowerCase() === cleanVal.toLowerCase()
+            );
+            payload.departmentName = portalDept ? portalDept.name : cleanVal;
+            if (portalDept) {
+                payload.departmentId = portalDept.id;
+            } else {
+                delete payload.departmentId;
+            }
+            const nextMsg =
+                typeof item.resultMessage === 'string' && item.resultMessage.startsWith('Warning:')
+                    ? undefined
+                    : item.resultMessage;
+            return { ...item, updatePayload: payload, resultMessage: nextMsg };
+        }
+
+        if (field === 'employeeGroup') {
+            if (item.type !== 'position') return item;
+            const portalGroup = currentStructure.employeeGroups.find(
+                g => g.name.trim().toLowerCase() === cleanVal.toLowerCase()
+            );
+            payload.employeeGroupName = portalGroup ? portalGroup.name : cleanVal;
+            if (portalGroup) {
+                payload.employeeGroupId = portalGroup.id;
+            } else {
+                delete payload.employeeGroupId;
+            }
+            return { ...item, updatePayload: payload };
+        }
+
+        if (field === 'section') {
+            if (item.type !== 'position') return item;
+            const resolvedDept = currentStructure.departments.find(
+                d =>
+                    (payload.departmentId && d.id === payload.departmentId) ||
+                    (payload.departmentName && d.name.trim().toLowerCase() === String(payload.departmentName).trim().toLowerCase())
+            );
+            if (!cleanVal) {
+                payload.sectionName = '';
+                if (item.action === 'update') {
+                    payload.sectionId = null;
+                } else {
+                    delete payload.sectionId;
+                }
+            } else {
+                const matchedSec =
+                    (resolvedDept &&
+                        activeSections.find(
+                            s => s.departmentId === resolvedDept.id && s.name.trim().toLowerCase() === cleanVal.toLowerCase()
+                        )) ||
+                    activeSections.find(s => s.name.trim().toLowerCase() === cleanVal.toLowerCase());
+                payload.sectionName = matchedSec ? matchedSec.name : cleanVal;
+                if (item.action === 'update') {
+                    payload.sectionId = matchedSec ? matchedSec.id : null;
+                }
+            }
+            return { ...item, updatePayload: payload };
+        }
+
+        if (field === 'revenueUnit') {
+            if (item.type !== 'position') return item;
+            const resolvedDept = currentStructure.departments.find(
+                d =>
+                    (payload.departmentId && d.id === payload.departmentId) ||
+                    (payload.departmentName && d.name.trim().toLowerCase() === String(payload.departmentName).trim().toLowerCase())
+            );
+            if (!cleanVal) {
+                payload.revenueUnitName = '';
+                if (item.action === 'update') {
+                    payload.revenueUnitId = null;
+                } else {
+                    delete payload.revenueUnitId;
+                }
+            } else {
+                const matchedRev =
+                    (resolvedDept &&
+                        (currentStructure.revenueUnits || []).find(
+                            r => r.departmentId === resolvedDept.id && r.name.trim().toLowerCase() === cleanVal.toLowerCase()
+                        )) ||
+                    (currentStructure.revenueUnits || []).find(r => r.name.trim().toLowerCase() === cleanVal.toLowerCase());
+                payload.revenueUnitName = matchedRev ? matchedRev.name : cleanVal;
+                if (item.action === 'update') {
+                    payload.revenueUnitId = matchedRev ? matchedRev.id : null;
+                }
+            }
+            return { ...item, updatePayload: payload };
+        }
+
+        return item;
+    };
+
+    const applyBulkUpdates = (
+        updates: { rowIndex: number; fieldKey: ValidationFieldType; newValue: string }[]
+    ) => {
+        if (updates.length === 0) return;
+
+        const updatesByRow = new Map<number, { fieldKey: ValidationFieldType; newValue: string }[]>();
+        const newOriginalEntries: Record<string, string> = {};
+        const touchedRows = new Set<number>();
+
+        for (const u of updates) {
+            const list = updatesByRow.get(u.rowIndex) || [];
+            list.push({ fieldKey: u.fieldKey, newValue: u.newValue });
+            updatesByRow.set(u.rowIndex, list);
+            touchedRows.add(u.rowIndex);
+
+            const origKey = `${u.rowIndex}::${u.fieldKey}`;
+            if (originalInvalidValues[origKey] === undefined && reviewItems[u.rowIndex]) {
+                newOriginalEntries[origKey] = getPayloadFieldValue(reviewItems[u.rowIndex], u.fieldKey);
+            }
+        }
+
+        if (Object.keys(newOriginalEntries).length > 0) {
+            setOriginalInvalidValues(prev => ({ ...prev, ...newOriginalEntries }));
+        }
+        setResolvedInSessionRows(prev => {
+            const next = new Set(prev);
+            touchedRows.forEach(idx => next.add(idx));
+            return next;
+        });
+        setValidationResolutionNote('');
+        setRevalidatedCleanBanner(false);
+
+        setReviewItems(prev =>
+            prev.map((item, idx) => {
+                const rowUpdates = updatesByRow.get(idx);
+                if (!rowUpdates) return item;
+                let nextItem = item;
+                for (const upd of rowUpdates) {
+                    nextItem = applyFieldUpdateToPayload(nextItem, upd.fieldKey, upd.newValue);
+                }
+                return nextItem;
+            })
+        );
+    };
+
+    const handleSingleReviewFieldFix = (
+        originalIndex: number,
+        field: ValidationFieldType,
+        newValue: string
+    ) => {
+        const resolved = newValue === '__CLEAR__' ? '' : newValue;
+        applyBulkUpdates([{ rowIndex: originalIndex, fieldKey: field, newValue: resolved }]);
+    };
+
+    const handleRevalidate = () => {
+        const freshSummary = validateReviewItems(reviewItems, currentStructure, activeSections, appMode);
+        if (freshSummary.errors.length === 0) {
+            setRequiresRevalidation(false);
+            setResolvedInSessionRows(new Set());
+            setOriginalInvalidValues({});
+            setBulkCustomSelections({});
+            setValidationResolutionNote('');
+            setRevalidatedCleanBanner(true);
+            if (reviewTab === 'errors') {
+                setReviewTab('all');
+            }
+        } else {
+            const remainingOrig: Record<string, string> = {};
+            for (const err of freshSummary.errors) {
+                const k = `${err.rowIndex}::${err.fieldKey}`;
+                if (originalInvalidValues[k] !== undefined) {
+                    remainingOrig[k] = originalInvalidValues[k];
+                }
+            }
+            setRequiresRevalidation(true);
+            setRevalidatedCleanBanner(false);
+            setOriginalInvalidValues(remainingOrig);
+            setResolvedInSessionRows(new Set());
+            setReviewTab('errors');
+            setValidationResolutionNote(
+                `${freshSummary.errors.length} validation ${freshSummary.errors.length === 1 ? 'issue' : 'issues'} remaining across ${freshSummary.errorItemCount} ${freshSummary.errorItemCount === 1 ? 'row' : 'rows'}.`
+            );
+        }
+    };
+
+    const handleQuickCreateMissingEntity = (type: 'department' | 'employee_group', name: string) => {
+        const cleanName = name.trim();
+        if (!cleanName) return;
+        setReviewItems(prev => {
+            const alreadyQueued = prev.some(
+                it => it.type === type && it.name.trim().toLowerCase() === cleanName.toLowerCase()
+            );
+            if (alreadyQueued) return prev;
+            return [
+                ...prev,
+                {
+                    type,
+                    name: cleanName,
+                    action: 'create' as const,
+                    status: 'pending' as const,
+                },
+            ];
+        });
+    };
+
+    // Filter review items for table (preserving original index in reviewItems)
     const filteredReviewItems = useMemo(() => {
         return reviewItems
-            .filter(item => {
+            .map((item, originalIndex) => ({
+                item,
+                originalIndex,
+                validationErrors: validationSummary.errorsByIndex.get(originalIndex) || []
+            }))
+            .filter(({ item, originalIndex, validationErrors }) => {
                 if (reviewTab === 'create' && item.action !== 'create') return false;
                 if (reviewTab === 'skip' && item.action !== 'skip_duplicate') return false;
                 if (reviewTab === 'delete' && item.action !== 'delete') return false;
                 if (reviewTab === 'update' && item.action !== 'update') return false;
+                if (
+                    reviewTab === 'errors' &&
+                    validationErrors.length === 0 &&
+                    item.status !== 'error' &&
+                    !resolvedInSessionRows.has(originalIndex)
+                ) {
+                    return false;
+                }
 
                 if (reviewSearch) {
                     const lower = reviewSearch.toLowerCase();
-                    return item.name.toLowerCase().includes(lower) || item.type.toLowerCase().includes(lower);
+                    const payload = item.updatePayload || {};
+                    const matchesText =
+                        item.name.toLowerCase().includes(lower) ||
+                        item.type.toLowerCase().includes(lower) ||
+                        String(payload.departmentName || '').toLowerCase().includes(lower) ||
+                        String(payload.employeeGroupName || '').toLowerCase().includes(lower) ||
+                        String(payload.sectionName || '').toLowerCase().includes(lower) ||
+                        String(payload.revenueUnitName || '').toLowerCase().includes(lower) ||
+                        String(item.resultMessage || '').toLowerCase().includes(lower) ||
+                        validationErrors.some((err: ItemValidationError) => err.message.toLowerCase().includes(lower));
+                    if (!matchesText) return false;
                 }
                 return true;
             })
             .sort((a, b) => {
-                const orderA = TYPE_ORDER[a.type] || 99;
-                const orderB = TYPE_ORDER[b.type] || 99;
+                const orderA = TYPE_ORDER[a.item.type] || 99;
+                const orderB = TYPE_ORDER[b.item.type] || 99;
                 if (orderA !== orderB) return orderA - orderB;
-                return a.name.localeCompare(b.name);
+                return a.item.name.localeCompare(b.item.name);
             });
-    }, [reviewItems, reviewTab, reviewSearch]);
+    }, [reviewItems, validationSummary, reviewTab, reviewSearch, resolvedInSessionRows]);
+
+    useEffect(() => {
+        setReviewPage(1);
+    }, [reviewTab, reviewSearch, reviewPageSize]);
+
+    const reviewTotalPages = useMemo(() => {
+        if (reviewPageSize === 'all') return 1;
+        return Math.max(1, Math.ceil(filteredReviewItems.length / reviewPageSize));
+    }, [filteredReviewItems.length, reviewPageSize]);
+
+    useEffect(() => {
+        if (reviewPage > reviewTotalPages) {
+            setReviewPage(reviewTotalPages);
+        }
+    }, [reviewPage, reviewTotalPages]);
+
+    const reviewRowOffset = reviewPageSize === 'all'
+        ? 0
+        : (Math.min(Math.max(1, reviewPage), reviewTotalPages) - 1) * reviewPageSize;
+
+    const paginatedReviewItems = useMemo(() => {
+        if (reviewPageSize === 'all') return filteredReviewItems;
+        return filteredReviewItems.slice(reviewRowOffset, reviewRowOffset + reviewPageSize);
+    }, [filteredReviewItems, reviewPageSize, reviewRowOffset]);
+
+    // Distinct current values for Bulk Change dropdowns
+    const bulkCurrentValueOptions = useMemo(() => {
+        const filteredSet = new Set(filteredReviewItems.map(f => f.originalIndex));
+        const counts = new Map<string, { display: string; count: number; hasError: boolean }>();
+        let allInvalidCount = 0;
+
+        reviewItems.forEach((item, idx) => {
+            if (item.action !== 'create' && item.action !== 'update') return;
+            if (bulkOnlyFiltered && !filteredSet.has(idx)) return;
+            if (bulkField === 'department' && item.type !== 'position' && item.type !== 'section') return;
+            if (bulkField !== 'department' && item.type !== 'position') return;
+
+            const rawVal = getPayloadFieldValue(item, bulkField);
+            const errs = validationSummary.errorsByIndex.get(idx) || [];
+            const fieldHasError = errs.some(e => e.fieldKey === bulkField);
+            if (fieldHasError) allInvalidCount++;
+
+            if (!rawVal && (bulkField === 'section' || bulkField === 'revenueUnit')) {
+                return;
+            }
+
+            const key = rawVal.toLowerCase();
+            const existing = counts.get(key);
+            if (existing) {
+                existing.count += 1;
+                if (fieldHasError) existing.hasError = true;
+            } else {
+                counts.set(key, { display: rawVal || '(Empty)', count: 1, hasError: fieldHasError });
+            }
+        });
+
+        const options = Array.from(counts.entries())
+            .map(([key, info]) => ({ key, ...info }))
+            .sort((a, b) => {
+                if (a.hasError !== b.hasError) return a.hasError ? -1 : 1;
+                return a.display.localeCompare(b.display);
+            });
+
+        return { options, allInvalidCount };
+    }, [reviewItems, filteredReviewItems, bulkOnlyFiltered, bulkField, validationSummary]);
+
+    const bulkCurrentDropdownOptions: AllowedTargetOption[] = useMemo(() => {
+        const opts: AllowedTargetOption[] = [];
+        if (bulkCurrentValueOptions.allInvalidCount > 0) {
+            opts.push({
+                value: '__ALL_INVALID__',
+                label: `All missing / invalid values (${bulkCurrentValueOptions.allInvalidCount} items)`,
+                badge: 'All Invalid',
+            });
+        }
+        for (const opt of bulkCurrentValueOptions.options) {
+            opts.push({
+                value: opt.display === '(Empty)' ? '__EMPTY__' : opt.display,
+                label: `${opt.display} (${opt.count} ${opt.count === 1 ? 'item' : 'items'})`,
+                badge: opt.hasError ? 'Not found' : undefined,
+            });
+        }
+        return opts;
+    }, [bulkCurrentValueOptions]);
+
+    const bulkNewDropdownOptions: AllowedTargetOption[] = useMemo(() => {
+        if (bulkField === 'department') {
+            return availableTargetOptions.departments.map(d => ({
+                value: d.name,
+                label: d.name,
+                badge: d.source === 'file' ? 'From File' : 'Portal',
+                source: d.source,
+            }));
+        }
+        if (bulkField === 'employeeGroup') {
+            return availableTargetOptions.employeeGroups.map(g => ({
+                value: g.name,
+                label: g.name,
+                badge: g.source === 'file' ? 'From File' : 'Portal',
+                source: g.source,
+            }));
+        }
+        if (bulkField === 'section') {
+            return availableTargetOptions.sections.map(s => ({
+                value: s.name,
+                label: s.name,
+                badge:
+                    s.source === 'file'
+                        ? s.departmentName
+                            ? `Dept: ${s.departmentName} • From File`
+                            : 'From File'
+                        : `Dept: ${s.departmentName}`,
+                source: s.source,
+                departmentName: s.departmentName,
+            }));
+        }
+        return availableTargetOptions.revenueUnits.map(r => ({
+            value: r.name,
+            label: r.name,
+            badge: `Dept: ${r.departmentName}`,
+            source: 'portal' as const,
+            departmentName: r.departmentName,
+        }));
+    }, [bulkField, availableTargetOptions]);
+
+    const bulkMatchingIndices = useMemo(() => {
+        if (!bulkCurrentValue) return [] as number[];
+        const filteredSet = new Set(filteredReviewItems.map(f => f.originalIndex));
+        const indices: number[] = [];
+
+        reviewItems.forEach((item, idx) => {
+            if (item.action !== 'create' && item.action !== 'update') return;
+            if (bulkOnlyFiltered && !filteredSet.has(idx)) return;
+            if (bulkField === 'department' && item.type !== 'position' && item.type !== 'section') return;
+            if (bulkField !== 'department' && item.type !== 'position') return;
+
+            const rawVal = getPayloadFieldValue(item, bulkField);
+
+            if (bulkCurrentValue === '__ALL_INVALID__') {
+                const errs = validationSummary.errorsByIndex.get(idx) || [];
+                if (errs.some(e => e.fieldKey === bulkField)) {
+                    indices.push(idx);
+                }
+            } else if (bulkCurrentValue === '__EMPTY__') {
+                if (!rawVal) indices.push(idx);
+            } else if (rawVal.toLowerCase() === bulkCurrentValue.toLowerCase()) {
+                indices.push(idx);
+            }
+        });
+
+        return indices;
+    }, [reviewItems, filteredReviewItems, bulkOnlyFiltered, bulkField, bulkCurrentValue, validationSummary]);
+
+    const handleApplyBulkChange = () => {
+        if (!bulkCurrentValue || !bulkNewValue || bulkMatchingIndices.length === 0) return;
+        const resolvedNewValue = bulkNewValue === '__CLEAR__' ? '' : bulkNewValue;
+        applyBulkUpdates(
+            bulkMatchingIndices.map(rowIndex => ({
+                rowIndex,
+                fieldKey: bulkField,
+                newValue: resolvedNewValue,
+            }))
+        );
+        setBulkCurrentValue('');
+        setBulkNewValue('');
+    };
+
+    const hasEditablePosOrSec = useMemo(
+        () =>
+            reviewItems.some(
+                it => (it.type === 'position' || it.type === 'section') && (it.action === 'create' || it.action === 'update')
+            ),
+        [reviewItems]
+    );
 
     // Review counts
     const reviewStats = useMemo(() => {
@@ -3344,9 +3852,9 @@ export default function App() {
             return [
                 { label: 'Delete Departments', count: reviewStats.toDeleteDept, color: 'text-blue-600' },
                 { label: 'Delete Employee Groups', count: reviewStats.toDeleteGroup, color: 'text-purple-600' },
+                { label: 'Delete Skills', count: reviewStats.toDeleteSkill, color: 'text-yellow-700' },
                 { label: 'Delete Sections', count: reviewStats.toDeleteSection, color: 'text-gray-700' },
                 { label: 'Delete Positions', count: reviewStats.toDeletePosition, color: 'text-teal-600' },
-                { label: 'Delete Skills', count: reviewStats.toDeleteSkill, color: 'text-yellow-700' },
                 { label: 'Skipped', count: reviewStats.skipped, color: 'text-amber-600' },
             ];
         }
@@ -3354,19 +3862,20 @@ export default function App() {
             return [
                 { label: 'Update Departments', count: reviewStats.toUpdateDept, color: 'text-blue-600' },
                 { label: 'Update Employee Groups', count: reviewStats.toUpdateGroup, color: 'text-purple-600' },
+                { label: 'Update Skills', count: reviewStats.toUpdateSkill, color: 'text-yellow-700' },
                 { label: 'Update Sections', count: reviewStats.toUpdateSection, color: 'text-gray-700' },
                 { label: 'Update Positions', count: reviewStats.toUpdatePosition, color: 'text-teal-600' },
-                { label: 'Update Skills', count: reviewStats.toUpdateSkill, color: 'text-yellow-700' },
                 { label: 'Skipped', count: reviewStats.skipped, color: 'text-amber-600' },
+                { label: 'Validation Errors', count: totalErrorCount, color: totalErrorCount > 0 ? 'text-red-600' : 'text-green-600' },
             ];
         }
         // appMode === 'import'
         const tiles = [
             { label: 'New Departments', count: reviewStats.toCreateDept, color: 'text-blue-600' },
             { label: 'New Employee Groups', count: reviewStats.toCreateGroup, color: 'text-purple-600' },
+            { label: 'New Skills', count: reviewStats.toCreateSkill, color: 'text-yellow-700' },
             { label: 'New Sections', count: reviewStats.toCreateSection, color: 'text-gray-700' },
             { label: 'New Positions', count: reviewStats.toCreatePosition, color: 'text-teal-600' },
-            { label: 'New Skills', count: reviewStats.toCreateSkill, color: 'text-yellow-700' },
             { label: 'Duplicates Skipped', count: reviewStats.skipped, color: 'text-amber-600' },
         ];
         if (reviewStats.toUpdate > 0) {
@@ -3375,21 +3884,24 @@ export default function App() {
         if (reviewStats.toDelete > 0) {
             tiles.push({ label: 'Items To Delete', count: reviewStats.toDelete, color: 'text-red-600' });
         }
+        tiles.push({
+            label: 'Validation Errors',
+            count: totalErrorCount,
+            color: totalErrorCount > 0 ? 'text-red-600' : 'text-green-600'
+        });
         return tiles;
-    }, [appMode, reviewStats]);
+    }, [appMode, reviewStats, totalErrorCount]);
 
     // Current Structure Preview filtered items by department
     const filteredPreviewSections = useMemo(() => {
         if (!previewSectionDeptId) return [];
-        const activeSections = (currentStructure.sections || []).filter(s => s.isActive !== false && (s as any).IsActive !== false && (s as any).isActive !== 'false' && (s as any).IsActive !== 'false');
         if (previewSectionDeptId === 'all') return activeSections;
         const targetDeptId = Number(previewSectionDeptId);
         return activeSections.filter(s => Number(s.departmentId) === targetDeptId);
-    }, [currentStructure.sections, previewSectionDeptId]);
+    }, [activeSections, previewSectionDeptId]);
 
     const filteredPreviewPositions = useMemo(() => {
         if (!previewPositionDeptId) return [];
-        const activePositions = (currentStructure.positions || []).filter(p => p.isActive !== false && (p as any).IsActive !== false && (p as any).isActive !== 'false' && (p as any).IsActive !== 'false');
         if (previewPositionDeptId === 'all') return activePositions;
         const targetDeptId = Number(previewPositionDeptId);
         return activePositions.filter(p => {
@@ -3399,15 +3911,15 @@ export default function App() {
             if (Array.isArray((p as any).departmentIds) && (p as any).departmentIds.length > 0) {
                 return (p as any).departmentIds.some((id: any) => Number(id) === targetDeptId);
             }
-            if (p.sectionId && currentStructure.sections) {
-                const sec = currentStructure.sections.find(s => s.id === p.sectionId);
+            if (p.sectionId) {
+                const sec = activeSections.find(s => s.id === p.sectionId);
                 if (sec && Number(sec.departmentId) === targetDeptId) {
                     return true;
                 }
             }
             return false;
         });
-    }, [currentStructure.positions, currentStructure.sections, previewPositionDeptId]);
+    }, [activePositions, activeSections, previewPositionDeptId]);
 
     // Steps configuration
     const importStepsList = [
@@ -3649,7 +4161,7 @@ export default function App() {
                                     <SectionIcon className="w-6 h-6" />
                                 </div>
                                 <div>
-                                    <span className="block text-2xl font-extrabold text-gray-900">{currentStructure.sections?.length || 0}</span>
+                                    <span className="block text-2xl font-extrabold text-gray-900">{activeSections.length}</span>
                                     <span className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Sections</span>
                                 </div>
                             </div>
@@ -3659,7 +4171,7 @@ export default function App() {
                                     <BriefcaseIcon className="w-6 h-6" />
                                 </div>
                                 <div>
-                                    <span className="block text-2xl font-extrabold text-teal-900">{currentStructure.positions?.length || 0}</span>
+                                    <span className="block text-2xl font-extrabold text-teal-900">{activePositions.length}</span>
                                     <span className="text-xs font-semibold text-teal-700 uppercase tracking-wider">Positions</span>
                                 </div>
                             </div>
@@ -3864,7 +4376,7 @@ export default function App() {
                                         <div className="bg-gray-50 px-4 py-2.5 font-bold text-gray-800 border-b border-gray-200 flex justify-between items-center">
                                             <span>Sections</span>
                                             <span className="text-xs bg-gray-200 text-gray-800 px-2 py-0.5 rounded-full font-semibold">
-                                                {previewSectionDeptId ? (previewSectionDeptId === 'all' ? (currentStructure.sections?.length || 0) : filteredPreviewSections.length) : 0}
+                                                {filteredPreviewSections.length}
                                             </span>
                                         </div>
                                         <div className="p-2.5 bg-slate-50 border-b border-gray-200">
@@ -3917,7 +4429,7 @@ export default function App() {
                                         <div className="bg-gray-50 px-4 py-2.5 font-bold text-gray-800 border-b border-gray-200 flex justify-between items-center">
                                             <span>Positions</span>
                                             <span className="text-xs bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full font-semibold">
-                                                {previewPositionDeptId ? (previewPositionDeptId === 'all' ? (currentStructure.positions?.length || 0) : filteredPreviewPositions.length) : 0}
+                                                {filteredPreviewPositions.length}
                                             </span>
                                         </div>
                                         <div className="p-2.5 bg-teal-50/40 border-b border-gray-200">
@@ -4050,7 +4562,7 @@ export default function App() {
                                     <SectionIcon className="w-6 h-6" />
                                 </div>
                                 <div>
-                                    <span className="block text-2xl font-extrabold text-gray-900">{currentStructure.sections?.length || 0}</span>
+                                    <span className="block text-2xl font-extrabold text-gray-900">{activeSections.length}</span>
                                     <span className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Sections</span>
                                 </div>
                             </div>
@@ -4060,7 +4572,7 @@ export default function App() {
                                     <BriefcaseIcon className="w-6 h-6" />
                                 </div>
                                 <div>
-                                    <span className="block text-2xl font-extrabold text-teal-900">{currentStructure.positions?.length || 0}</span>
+                                    <span className="block text-2xl font-extrabold text-teal-900">{activePositions.length}</span>
                                     <span className="text-xs font-semibold text-teal-700 uppercase tracking-wider">Positions</span>
                                 </div>
                             </div>
@@ -4226,13 +4738,13 @@ export default function App() {
                                                 <div className="flex items-center gap-2">
                                                     <span className="font-bold text-gray-800">Sections</span>
                                                     <span className="text-xs bg-gray-200 text-gray-800 px-2 py-0.5 rounded-full font-semibold">
-                                                        {deleteSelectedSections.size}/{(currentStructure.sections || []).length}
+                                                        {deleteSelectedSections.size}/{activeSections.length}
                                                     </span>
                                                 </div>
                                                 <button
                                                     type="button"
                                                     onClick={() => {
-                                                        const filtered = (currentStructure.sections || []).filter(s => {
+                                                        const filtered = activeSections.filter(s => {
                                                             const matchesSearch = s.name.toLowerCase().includes(deleteSearchTerm.toLowerCase());
                                                             const matchesDept = selectListSectionDeptId === 'all' || !selectListSectionDeptId || String(s.departmentId) === String(selectListSectionDeptId);
                                                             return matchesSearch && matchesDept;
@@ -4250,7 +4762,7 @@ export default function App() {
                                                     className="text-xs font-bold text-gray-700 hover:text-gray-900"
                                                 >
                                                     {(() => {
-                                                        const filtered = (currentStructure.sections || []).filter(s => {
+                                                        const filtered = activeSections.filter(s => {
                                                             const matchesSearch = s.name.toLowerCase().includes(deleteSearchTerm.toLowerCase());
                                                             const matchesDept = selectListSectionDeptId === 'all' || !selectListSectionDeptId || String(s.departmentId) === String(selectListSectionDeptId);
                                                             return matchesSearch && matchesDept;
@@ -4275,7 +4787,7 @@ export default function App() {
                                                 </select>
                                             </div>
                                             <div className="max-h-64 overflow-y-auto p-3 space-y-1 flex-1">
-                                                {(currentStructure.sections || [])
+                                                {activeSections
                                                     .filter(s => {
                                                         const matchesSearch = s.name.toLowerCase().includes(deleteSearchTerm.toLowerCase());
                                                         const matchesDept = selectListSectionDeptId === 'all' || !selectListSectionDeptId || String(s.departmentId) === String(selectListSectionDeptId);
@@ -4309,7 +4821,7 @@ export default function App() {
                                                             </label>
                                                         );
                                                     })}
-                                                {(currentStructure.sections || []).length === 0 && (
+                                                {activeSections.length === 0 && (
                                                     <span className="text-xs text-gray-400 italic block p-2">No sections found</span>
                                                 )}
                                             </div>
@@ -4321,13 +4833,13 @@ export default function App() {
                                                 <div className="flex items-center gap-2">
                                                     <span className="font-bold text-gray-800">Positions</span>
                                                     <span className="text-xs bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full font-semibold">
-                                                        {deleteSelectedPositions.size}/{(currentStructure.positions || []).length}
+                                                        {deleteSelectedPositions.size}/{activePositions.length}
                                                     </span>
                                                 </div>
                                                 <button
                                                     type="button"
                                                     onClick={() => {
-                                                        const filtered = (currentStructure.positions || []).filter(p => {
+                                                        const filtered = activePositions.filter(p => {
                                                             const matchesSearch = p.name.toLowerCase().includes(deleteSearchTerm.toLowerCase());
                                                             const matchesDept = selectListPositionDeptId === 'all' || !selectListPositionDeptId || String(p.departmentId) === String(selectListPositionDeptId);
                                                             return matchesSearch && matchesDept;
@@ -4345,7 +4857,7 @@ export default function App() {
                                                     className="text-xs font-bold text-teal-600 hover:text-teal-800"
                                                 >
                                                     {(() => {
-                                                        const filtered = (currentStructure.positions || []).filter(p => {
+                                                        const filtered = activePositions.filter(p => {
                                                             const matchesSearch = p.name.toLowerCase().includes(deleteSearchTerm.toLowerCase());
                                                             const matchesDept = selectListPositionDeptId === 'all' || !selectListPositionDeptId || String(p.departmentId) === String(selectListPositionDeptId);
                                                             return matchesSearch && matchesDept;
@@ -4370,7 +4882,7 @@ export default function App() {
                                                 </select>
                                             </div>
                                             <div className="max-h-64 overflow-y-auto p-3 space-y-1 flex-1">
-                                                {(currentStructure.positions || [])
+                                                {activePositions
                                                     .filter(p => {
                                                         const matchesSearch = p.name.toLowerCase().includes(deleteSearchTerm.toLowerCase());
                                                         const matchesDept = selectListPositionDeptId === 'all' || !selectListPositionDeptId || String(p.departmentId) === String(selectListPositionDeptId);
@@ -4413,7 +4925,7 @@ export default function App() {
                                                             </label>
                                                         );
                                                     })}
-                                                {(currentStructure.positions || []).length === 0 && (
+                                                {activePositions.length === 0 && (
                                                     <span className="text-xs text-gray-400 italic block p-2">No positions found</span>
                                                 )}
                                             </div>
@@ -4685,11 +5197,27 @@ export default function App() {
                                     File: <strong>{uploadedFileName}</strong> ({parsedRows.length} rows)
                                 </span>
                             </div>
-                            <p className="text-sm text-gray-600">
-                                {appMode === 'delete' 
-                                    ? 'Select which columns from your uploaded file contain the Names of Departments and Employee Groups to delete.'
-                                    : 'Select which columns from your uploaded file represent Departments and Employee Groups.'}
-                            </p>
+                            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                                <p className="text-sm text-gray-600">
+                                    {appMode === 'delete' 
+                                        ? 'Select which columns from your uploaded file contain the Names of Departments and Employee Groups to delete.'
+                                        : 'Select which columns from your uploaded file represent Departments and Employee Groups.'}
+                                </p>
+                                <div className="flex flex-wrap items-center gap-4 text-xs font-medium text-gray-700 shrink-0">
+                                    <span className="inline-flex items-center gap-1.5">
+                                        <span className="w-3.5 h-3.5 rounded border border-yellow-300 bg-yellow-100 inline-block" />
+                                        Automapped
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5">
+                                        <span className="w-3.5 h-3.5 rounded border border-blue-300 bg-blue-100 inline-block" />
+                                        Manually mapped
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5">
+                                        <span className="w-3.5 h-3.5 rounded border border-gray-300 bg-white inline-block" />
+                                        Not mapped
+                                    </span>
+                                </div>
+                            </div>
                         </div>
 
                         {/* Mapping Cards */}
@@ -4710,20 +5238,20 @@ export default function App() {
                                     )}
                                 </div>
                                 <div className={`grid ${appMode === 'delete' ? 'grid-cols-1 md:grid-cols-2' : 'md:grid-cols-3'} gap-4`}>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('deptColumn', deptColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">
                                             {appMode === 'delete' ? 'Department Name (to Delete):' : appMode === 'update' ? 'Department (Match by):' : 'Departments:'}
                                         </label>
                                         <span className="block text-xs text-gray-500 mb-2">
                                             {appMode === 'delete' ? 'Column with department names to delete' : appMode === 'update' ? 'Existing department name in Planday' : 'Department name'}
                                         </span>
-                                        <select value={deptColumn} onChange={(e) => setDeptColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 font-medium">
+                                        <select value={deptColumn} onChange={(e) => handleManualMappingChange('deptColumn', e.target.value, setDeptColumn)} className={getMappingSelectClass('deptColumn', deptColumn, 'focus:ring-blue-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
                                     {appMode !== 'delete' && (
-                                        <div>
+                                        <div className={getMappingFieldContainerClass('deptUpdateNameColumn', deptUpdateNameColumn)}>
                                             <label className="block text-sm font-bold text-gray-800 mb-1 flex items-center gap-1.5">
                                                 <span>UPDATE - Department Name:</span>
                                                 <span className="text-xs font-normal text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded">New Name</span>
@@ -4731,21 +5259,21 @@ export default function App() {
                                             <span className="block text-xs text-gray-500 mb-2">
                                                 New name to rename department to (Optional)
                                             </span>
-                                            <select value={deptUpdateNameColumn} onChange={(e) => setDeptUpdateNameColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-amber-500 font-medium">
+                                            <select value={deptUpdateNameColumn} onChange={(e) => handleManualMappingChange('deptUpdateNameColumn', e.target.value, setDeptUpdateNameColumn)} className={getMappingSelectClass('deptUpdateNameColumn', deptUpdateNameColumn, 'focus:ring-amber-500')}>
                                                 <option value="">-- None --</option>
                                                 {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                             </select>
                                         </div>
                                     )}
                                     {appMode !== 'delete' && (
-                                        <div>
+                                        <div className={getMappingFieldContainerClass('deptNumberColumn', deptNumberColumn)}>
                                             <label className="block text-sm font-bold text-gray-800 mb-1">
                                                 {appMode === 'update' ? 'Department Number (Optional):' : 'Dept Number (Opt):'}
                                             </label>
                                             <span className="block text-xs text-gray-500 mb-2">
                                                 {appMode === 'update' ? 'New or updated department number' : 'Optional department number'}
                                             </span>
-                                            <select value={deptNumberColumn} onChange={(e) => setDeptNumberColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 font-medium">
+                                            <select value={deptNumberColumn} onChange={(e) => handleManualMappingChange('deptNumberColumn', e.target.value, setDeptNumberColumn)} className={getMappingSelectClass('deptNumberColumn', deptNumberColumn, 'focus:ring-blue-500')}>
                                                 <option value="">-- None --</option>
                                                 {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                             </select>
@@ -4765,41 +5293,41 @@ export default function App() {
                                     )}
                                 </div>
                                 <div className={`grid ${appMode === 'delete' ? 'grid-cols-1 md:grid-cols-2' : 'md:grid-cols-2 lg:grid-cols-3'} gap-4`}>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('groupColumn', groupColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-2">
                                             {appMode === 'delete' ? 'Employee Group Name (to Delete):' : 'Employee Groups:'}
                                         </label>
-                                        <select value={groupColumn} onChange={(e) => setGroupColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 font-medium">
+                                        <select value={groupColumn} onChange={(e) => handleManualMappingChange('groupColumn', e.target.value, setGroupColumn)} className={getMappingSelectClass('groupColumn', groupColumn, 'focus:ring-blue-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
                                     {appMode !== 'delete' && (
                                         <>
-                                            <div>
+                                            <div className={getMappingFieldContainerClass('wageTypeColumn', wageTypeColumn)}>
                                                 <label className="block text-sm font-bold text-gray-800 mb-2">Group: Default Wage Type (HourlyRate/ShiftRate):</label>
-                                                <select value={wageTypeColumn} onChange={(e) => setWageTypeColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 font-medium">
+                                                <select value={wageTypeColumn} onChange={(e) => handleManualMappingChange('wageTypeColumn', e.target.value, setWageTypeColumn)} className={getMappingSelectClass('wageTypeColumn', wageTypeColumn, 'focus:ring-blue-500')}>
                                                     <option value="">-- None --</option>
                                                     {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                                 </select>
                                             </div>
-                                            <div>
+                                            <div className={getMappingFieldContainerClass('rateColumn', rateColumn)}>
                                                 <label className="block text-sm font-bold text-gray-800 mb-2">Group: Default Rate:</label>
-                                                <select value={rateColumn} onChange={(e) => setRateColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 font-medium">
+                                                <select value={rateColumn} onChange={(e) => handleManualMappingChange('rateColumn', e.target.value, setRateColumn)} className={getMappingSelectClass('rateColumn', rateColumn, 'focus:ring-blue-500')}>
                                                     <option value="">-- None --</option>
                                                     {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                                 </select>
                                             </div>
-                                            <div>
+                                            <div className={getMappingFieldContainerClass('salaryCodeColumn', salaryCodeColumn)}>
                                                 <label className="block text-sm font-bold text-gray-800 mb-2">Group: Salary Code:</label>
-                                                <select value={salaryCodeColumn} onChange={(e) => setSalaryCodeColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 font-medium">
+                                                <select value={salaryCodeColumn} onChange={(e) => handleManualMappingChange('salaryCodeColumn', e.target.value, setSalaryCodeColumn)} className={getMappingSelectClass('salaryCodeColumn', salaryCodeColumn, 'focus:ring-blue-500')}>
                                                     <option value="">-- None --</option>
                                                     {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                                 </select>
                                             </div>
-                                            <div>
+                                            <div className={getMappingFieldContainerClass('salaryCode2Column', salaryCode2Column)}>
                                                 <label className="block text-sm font-bold text-gray-800 mb-2">Group: Salary Code 2 (needs activation):</label>
-                                                <select value={salaryCode2Column} onChange={(e) => setSalaryCode2Column(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 font-medium">
+                                                <select value={salaryCode2Column} onChange={(e) => handleManualMappingChange('salaryCode2Column', e.target.value, setSalaryCode2Column)} className={getMappingSelectClass('salaryCode2Column', salaryCode2Column, 'focus:ring-blue-500')}>
                                                     <option value="">-- None --</option>
                                                     {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                                 </select>
@@ -4825,46 +5353,46 @@ export default function App() {
                                     )}
                                 </div>
                                 <div className={`grid ${appMode === 'delete' ? 'grid-cols-1 md:grid-cols-2' : appMode === 'update' ? 'md:grid-cols-2 lg:grid-cols-4' : 'md:grid-cols-3'} gap-4`}>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('sectionNameColumn', sectionNameColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">
                                             {appMode === 'delete' ? 'Section Name (to Delete):' : appMode === 'update' ? 'Section (Match by):' : 'Section Name:'}
                                         </label>
                                         <span className="block text-xs text-gray-500 mb-2">
                                             {appMode === 'delete' ? 'Column with section names to delete' : appMode === 'update' ? 'Existing section name in Planday' : 'Section name'}
                                         </span>
-                                        <select value={sectionNameColumn} onChange={(e) => setSectionNameColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-teal-500 font-medium">
+                                        <select value={sectionNameColumn} onChange={(e) => handleManualMappingChange('sectionNameColumn', e.target.value, setSectionNameColumn)} className={getMappingSelectClass('sectionNameColumn', sectionNameColumn, 'focus:ring-teal-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('sectionDeptColumn', sectionDeptColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">
                                             Section Department:
                                         </label>
                                         <span className="block text-xs text-gray-500 mb-2">
                                             Department the section belongs to
                                         </span>
-                                        <select value={sectionDeptColumn} onChange={(e) => setSectionDeptColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-teal-500 font-medium">
+                                        <select value={sectionDeptColumn} onChange={(e) => handleManualMappingChange('sectionDeptColumn', e.target.value, setSectionDeptColumn)} className={getMappingSelectClass('sectionDeptColumn', sectionDeptColumn, 'focus:ring-teal-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
                                     {appMode !== 'delete' && (
-                                        <div>
+                                        <div className={getMappingFieldContainerClass('sectionColorColumn', sectionColorColumn)}>
                                             <label className="block text-sm font-bold text-gray-800 mb-1">
                                                 Section Color (Opt):
                                             </label>
                                             <span className="block text-xs text-gray-500 mb-2">
                                                 Hex color code (e.g. #2CD08E)
                                             </span>
-                                            <select value={sectionColorColumn} onChange={(e) => setSectionColorColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-teal-500 font-medium">
+                                            <select value={sectionColorColumn} onChange={(e) => handleManualMappingChange('sectionColorColumn', e.target.value, setSectionColorColumn)} className={getMappingSelectClass('sectionColorColumn', sectionColorColumn, 'focus:ring-teal-500')}>
                                                 <option value="">-- None --</option>
                                                 {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                             </select>
                                         </div>
                                     )}
                                     {appMode === 'update' && (
-                                        <div>
+                                        <div className={getMappingFieldContainerClass('sectionUpdateNameColumn', sectionUpdateNameColumn)}>
                                             <label className="block text-sm font-bold text-gray-800 mb-1 flex items-center gap-1.5">
                                                 <span>UPDATE - Section Name:</span>
                                                 <span className="text-xs font-normal text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded">New Name</span>
@@ -4872,7 +5400,7 @@ export default function App() {
                                             <span className="block text-xs text-gray-500 mb-2">
                                                 New name for section (Optional)
                                             </span>
-                                            <select value={sectionUpdateNameColumn} onChange={(e) => setSectionUpdateNameColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-amber-500 font-medium">
+                                            <select value={sectionUpdateNameColumn} onChange={(e) => handleManualMappingChange('sectionUpdateNameColumn', e.target.value, setSectionUpdateNameColumn)} className={getMappingSelectClass('sectionUpdateNameColumn', sectionUpdateNameColumn, 'focus:ring-amber-500')}>
                                                 <option value="">-- None --</option>
                                                 {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                             </select>
@@ -4893,20 +5421,20 @@ export default function App() {
                                     )}
                                 </div>
                                 <div className="grid md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('posNameColumn', posNameColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">
                                             {appMode === 'update' ? 'Position (Match by):' : 'Position Name:'}
                                         </label>
                                         <span className="block text-xs text-gray-500 mb-2">
                                             {appMode === 'update' ? 'Existing position name in Planday' : 'Position name'}
                                         </span>
-                                        <select value={posNameColumn} onChange={(e) => setPosNameColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 font-medium">
+                                        <select value={posNameColumn} onChange={(e) => handleManualMappingChange('posNameColumn', e.target.value, setPosNameColumn)} className={getMappingSelectClass('posNameColumn', posNameColumn, 'focus:ring-purple-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
                                     {appMode === 'update' && (
-                                        <div>
+                                        <div className={getMappingFieldContainerClass('posUpdateNameColumn', posUpdateNameColumn)}>
                                             <label className="block text-sm font-bold text-gray-800 mb-1 flex items-center gap-1.5">
                                                 <span>UPDATE - Position Name:</span>
                                                 <span className="text-xs font-normal text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded">New Name</span>
@@ -4914,88 +5442,88 @@ export default function App() {
                                             <span className="block text-xs text-gray-500 mb-2">
                                                 New name for position (Optional)
                                             </span>
-                                            <select value={posUpdateNameColumn} onChange={(e) => setPosUpdateNameColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-amber-500 font-medium">
+                                            <select value={posUpdateNameColumn} onChange={(e) => handleManualMappingChange('posUpdateNameColumn', e.target.value, setPosUpdateNameColumn)} className={getMappingSelectClass('posUpdateNameColumn', posUpdateNameColumn, 'focus:ring-amber-500')}>
                                                 <option value="">-- None --</option>
                                                 {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                             </select>
                                         </div>
                                     )}
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('posDeptColumn', posDeptColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">
                                             {appMode === 'update' ? 'Position Dept (Opt):' : 'Position Dept:'}
                                         </label>
                                         <span className="block text-xs text-gray-500 mb-2">
                                             {appMode === 'update' ? 'Department filter / scope (Opt)' : 'Department position belongs to'}
                                         </span>
-                                        <select value={posDeptColumn} onChange={(e) => setPosDeptColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 font-medium">
+                                        <select value={posDeptColumn} onChange={(e) => handleManualMappingChange('posDeptColumn', e.target.value, setPosDeptColumn)} className={getMappingSelectClass('posDeptColumn', posDeptColumn, 'focus:ring-purple-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('posGroupColumn', posGroupColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">
                                             {appMode === 'update' ? 'Position Group (Opt):' : 'Position Group:'}
                                         </label>
                                         <span className="block text-xs text-gray-500 mb-2">
                                             {appMode === 'update' ? 'Group filter / scope (Opt)' : 'Employee group position belongs to'}
                                         </span>
-                                        <select value={posGroupColumn} onChange={(e) => setPosGroupColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 font-medium">
+                                        <select value={posGroupColumn} onChange={(e) => handleManualMappingChange('posGroupColumn', e.target.value, setPosGroupColumn)} className={getMappingSelectClass('posGroupColumn', posGroupColumn, 'focus:ring-purple-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('posSectionColumn', posSectionColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">Pos. Section (Opt):</label>
                                         <span className="block text-xs text-gray-500 mb-2">Section assignment</span>
-                                        <select value={posSectionColumn} onChange={(e) => setPosSectionColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 font-medium">
+                                        <select value={posSectionColumn} onChange={(e) => handleManualMappingChange('posSectionColumn', e.target.value, setPosSectionColumn)} className={getMappingSelectClass('posSectionColumn', posSectionColumn, 'focus:ring-purple-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('posColorColumn', posColorColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">Pos. Color (Opt):</label>
                                         <span className="block text-xs text-gray-500 mb-2">Hex color code (e.g. #21E56E)</span>
-                                        <select value={posColorColumn} onChange={(e) => setPosColorColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 font-medium">
+                                        <select value={posColorColumn} onChange={(e) => handleManualMappingChange('posColorColumn', e.target.value, setPosColorColumn)} className={getMappingSelectClass('posColorColumn', posColorColumn, 'focus:ring-purple-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('posValidFromColumn', posValidFromColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">Pos. Valid From (Opt):</label>
                                         <span className="block text-xs text-gray-500 mb-2">Valid from date</span>
-                                        <select value={posValidFromColumn} onChange={(e) => setPosValidFromColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 font-medium">
+                                        <select value={posValidFromColumn} onChange={(e) => handleManualMappingChange('posValidFromColumn', e.target.value, setPosValidFromColumn)} className={getMappingSelectClass('posValidFromColumn', posValidFromColumn, 'focus:ring-purple-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('posValidToColumn', posValidToColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">Pos. Valid To (Opt):</label>
                                         <span className="block text-xs text-gray-500 mb-2">Valid to date</span>
-                                        <select value={posValidToColumn} onChange={(e) => setPosValidToColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 font-medium">
+                                        <select value={posValidToColumn} onChange={(e) => handleManualMappingChange('posValidToColumn', e.target.value, setPosValidToColumn)} className={getMappingSelectClass('posValidToColumn', posValidToColumn, 'focus:ring-purple-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('posSkillsColumn', posSkillsColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">Pos. Skills (Opt):</label>
                                         <span className="block text-xs text-gray-500 mb-2">Comma-separated skills</span>
-                                        <select value={posSkillsColumn} onChange={(e) => setPosSkillsColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 font-medium">
+                                        <select value={posSkillsColumn} onChange={(e) => handleManualMappingChange('posSkillsColumn', e.target.value, setPosSkillsColumn)} className={getMappingSelectClass('posSkillsColumn', posSkillsColumn, 'focus:ring-purple-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('posPayrollColumn', posPayrollColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">Pos. In Payroll / Affect Rev (Opt):</label>
                                         <span className="block text-xs text-gray-500 mb-2">true/false (defaults to true)</span>
-                                        <select value={posPayrollColumn} onChange={(e) => setPosPayrollColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 font-medium">
+                                        <select value={posPayrollColumn} onChange={(e) => handleManualMappingChange('posPayrollColumn', e.target.value, setPosPayrollColumn)} className={getMappingSelectClass('posPayrollColumn', posPayrollColumn, 'focus:ring-purple-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('posRevenueUnitColumn', posRevenueUnitColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-1">Pos. Rev Unit (Opt):</label>
                                         <span className="block text-xs text-gray-500 mb-2">Revenue unit name</span>
-                                        <select value={posRevenueUnitColumn} onChange={(e) => setPosRevenueUnitColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 font-medium">
+                                        <select value={posRevenueUnitColumn} onChange={(e) => handleManualMappingChange('posRevenueUnitColumn', e.target.value, setPosRevenueUnitColumn)} className={getMappingSelectClass('posRevenueUnitColumn', posRevenueUnitColumn, 'focus:ring-purple-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
@@ -5009,16 +5537,16 @@ export default function App() {
                             <div className="bg-gray-50 p-6 rounded-2xl border border-gray-200">
                                 <h3 className="text-lg font-bold text-gray-900 mb-4 border-b border-gray-200 pb-2">Skills</h3>
                                 <div className="grid md:grid-cols-2 gap-4">
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('skillNameColumn', skillNameColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-2">Skill Name:</label>
-                                        <select value={skillNameColumn} onChange={(e) => setSkillNameColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-teal-500 font-medium">
+                                        <select value={skillNameColumn} onChange={(e) => handleManualMappingChange('skillNameColumn', e.target.value, setSkillNameColumn)} className={getMappingSelectClass('skillNameColumn', skillNameColumn, 'focus:ring-teal-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
                                     </div>
-                                    <div>
+                                    <div className={getMappingFieldContainerClass('skillDescColumn', skillDescColumn)}>
                                         <label className="block text-sm font-bold text-gray-800 mb-2">Skill Description (Opt):</label>
-                                        <select value={skillDescColumn} onChange={(e) => setSkillDescColumn(e.target.value)} className="w-full p-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-teal-500 font-medium">
+                                        <select value={skillDescColumn} onChange={(e) => handleManualMappingChange('skillDescColumn', e.target.value, setSkillDescColumn)} className={getMappingSelectClass('skillDescColumn', skillDescColumn, 'focus:ring-teal-500')}>
                                             <option value="">-- None --</option>
                                             {parsedHeaders.map(h => <option key={h} value={h}>{h}</option>)}
                                         </select>
@@ -5364,6 +5892,220 @@ export default function App() {
                             </div>
                         )}
 
+                        {/* Pre-Execution Reference Validation Banner & Grouped Resolution */}
+                        {appMode !== 'delete' && (validationSummary.errors.length > 0 || requiresRevalidation || revalidatedCleanBanner) && (
+                            validationSummary.errors.length === 0 && !requiresRevalidation && revalidatedCleanBanner ? (
+                                <div className="bg-emerald-50 border-l-4 border-emerald-500 p-5 rounded-r-xl shadow-sm flex flex-wrap items-center justify-between gap-3">
+                                    <div className="flex items-start gap-3">
+                                        <CheckIcon className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5" />
+                                        <div>
+                                            <h3 className="text-sm font-bold text-emerald-900">
+                                                Re-validation passed — 0 errors found
+                                            </h3>
+                                            <p className="text-xs text-emerald-700 mt-0.5">
+                                                All items match your Planday portal or queued file creations. Review your structure below and click &ldquo;Confirm &amp; Import Structure&rdquo; when ready.
+                                            </p>
+                                        </div>
+                                    </div>
+                                </div>
+                            ) : validationSummary.errors.length === 0 && requiresRevalidation ? (
+                                <div className="bg-amber-50 border-l-4 border-amber-500 p-5 rounded-r-xl shadow-sm flex flex-wrap items-center justify-between gap-3">
+                                    <div className="flex items-start gap-3">
+                                        <CheckIcon className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+                                        <div>
+                                            <h3 className="text-sm font-bold text-amber-900">
+                                                Edits applied — Re-validation required
+                                            </h3>
+                                            <p className="text-xs text-amber-800 mt-0.5">
+                                                Click &ldquo;Re-validate&rdquo; to verify all items and unlock the import confirmation button.
+                                            </p>
+                                        </div>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={handleRevalidate}
+                                        className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg shadow-sm transition-colors flex items-center gap-1.5"
+                                    >
+                                        <RefreshIcon className="w-4 h-4" />
+                                        <span>Re-validate</span>
+                                    </button>
+                                </div>
+                            ) : (
+                                <div className="bg-red-50 border-l-4 border-red-500 p-5 rounded-r-xl shadow-sm space-y-4">
+                                    <div className="flex flex-wrap items-start justify-between gap-3">
+                                        <div className="flex items-start gap-3">
+                                            <AlertIcon className="h-5 w-5 text-red-600 shrink-0 mt-0.5" />
+                                            <div>
+                                                <h3 className="text-sm font-bold text-red-900">
+                                                    Validation Check: {validationSummary.errors.length} {validationSummary.errors.length === 1 ? 'issue' : 'issues'} across {validationSummary.errorItemCount} {validationSummary.errorItemCount === 1 ? 'row' : 'rows'}
+                                                </h3>
+                                                <p className="text-xs text-red-700 mt-0.5">
+                                                    These values were not found in your Planday portal or queued for creation in this file. Fix them below or in the table, then click &ldquo;Re-validate&rdquo;.
+                                                </p>
+                                                {validationResolutionNote && (
+                                                    <p className="text-xs font-bold text-red-800 mt-1">
+                                                        {validationResolutionNote}
+                                                    </p>
+                                                )}
+                                            </div>
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                            <button
+                                                type="button"
+                                                onClick={() => setReviewTab('errors')}
+                                                className="px-3 py-1.5 bg-white hover:bg-red-100 text-red-800 border border-red-300 text-xs font-bold rounded-lg transition-colors"
+                                            >
+                                                Filter Validation Errors ({totalErrorCount})
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={handleRevalidate}
+                                                className="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-lg transition-colors flex items-center gap-1.5 shadow-sm"
+                                            >
+                                                <RefreshIcon className="w-3.5 h-3.5" />
+                                                <span>Re-validate</span>
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    {/* Grouped Errors with Similarity Recommendations & Bulk Apply */}
+                                    <div className="space-y-2.5">
+                                        {validationSummary.groupedErrors.map((grp) => {
+                                            const customVal = bulkCustomSelections[grp.groupKey] || '';
+                                            const canQuickCreate =
+                                                appMode === 'import' &&
+                                                (grp.fieldKey === 'department' || grp.fieldKey === 'employeeGroup') &&
+                                                Boolean(grp.value);
+
+                                            return (
+                                                <div
+                                                    key={grp.groupKey}
+                                                    className="bg-white/95 border border-red-200 rounded-xl p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                                                >
+                                                    <div className="space-y-1 min-w-0">
+                                                        <div className="flex flex-wrap items-center gap-2">
+                                                            <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">
+                                                                {formatActionTypeLabel(grp.actionType)}
+                                                            </span>
+                                                            <span className="font-bold text-gray-800">{grp.field}:</span>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    setReviewTab('errors');
+                                                                    setBulkField(grp.fieldKey);
+                                                                    setBulkCurrentValue(grp.value || '__EMPTY__');
+                                                                    setBulkNewValue(grp.recommendedMatch?.value || '');
+                                                                }}
+                                                                className="px-2 py-0.5 rounded bg-red-100 text-red-900 font-bold hover:bg-red-200 transition-colors"
+                                                                title="Filter errors and prefill Bulk Change"
+                                                            >
+                                                                &ldquo;{grp.value || '(Empty)'}&rdquo;
+                                                            </button>
+                                                            <span className="px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200 font-bold">
+                                                                {grp.matchCount} {grp.matchCount === 1 ? 'row' : 'rows'}
+                                                            </span>
+                                                        </div>
+                                                        <p className="text-red-700 truncate">{grp.sampleMessage}</p>
+                                                    </div>
+
+                                                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                                        {grp.recommendedMatch && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    applyBulkUpdates(
+                                                                        grp.rowIndices.map((rowIndex) => ({
+                                                                            rowIndex,
+                                                                            fieldKey: grp.fieldKey,
+                                                                            newValue: grp.recommendedMatch!.value,
+                                                                        }))
+                                                                    );
+                                                                }}
+                                                                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg transition-colors flex items-center gap-1.5 shadow-sm"
+                                                                title={`Similarity score: ${Math.round(grp.recommendedMatch.score * 100)}%`}
+                                                            >
+                                                                <span>
+                                                                    {grp.matchCount > 1
+                                                                        ? `Apply "${grp.recommendedMatch.value}" to all (${grp.matchCount})`
+                                                                        : `Apply "${grp.recommendedMatch.value}"`}
+                                                                </span>
+                                                                <span className="px-1.5 py-0.2 bg-emerald-800/40 rounded text-[10px]">
+                                                                    {Math.round(grp.recommendedMatch.score * 100)}%
+                                                                </span>
+                                                            </button>
+                                                        )}
+
+                                                        <div className="flex items-center gap-1.5">
+                                                            <span className="text-gray-500 font-semibold">Custom:</span>
+                                                            <div className="w-56">
+                                                                <SearchableOptionSelect
+                                                                    value={customVal}
+                                                                    onChange={(val) =>
+                                                                        setBulkCustomSelections((prev) => ({
+                                                                            ...prev,
+                                                                            [grp.groupKey]: val,
+                                                                        }))
+                                                                    }
+                                                                    options={grp.allowedOptions}
+                                                                    recommendedMatch={grp.recommendedMatch}
+                                                                    allowClear={grp.fieldKey === 'section' || grp.fieldKey === 'revenueUnit'}
+                                                                    placeholder={`Search ${grp.field.toLowerCase()}...`}
+                                                                    searchPlaceholder={`Search ${grp.field.toLowerCase()}...`}
+                                                                />
+                                                            </div>
+                                                            <button
+                                                                type="button"
+                                                                disabled={!customVal}
+                                                                onClick={() => {
+                                                                    if (!customVal) return;
+                                                                    const resolved = customVal === '__CLEAR__' ? '' : customVal;
+                                                                    applyBulkUpdates(
+                                                                        grp.rowIndices.map((rowIndex) => ({
+                                                                            rowIndex,
+                                                                            fieldKey: grp.fieldKey,
+                                                                            newValue: resolved,
+                                                                        }))
+                                                                    );
+                                                                    setBulkCustomSelections((prev) => {
+                                                                        const next = { ...prev };
+                                                                        delete next[grp.groupKey];
+                                                                        return next;
+                                                                    });
+                                                                }}
+                                                                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 text-white font-bold rounded-lg transition-colors"
+                                                            >
+                                                                {grp.matchCount > 1 ? `Apply to all (${grp.matchCount})` : 'Apply'}
+                                                            </button>
+                                                        </div>
+
+                                                        {canQuickCreate && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() =>
+                                                                    handleQuickCreateMissingEntity(
+                                                                        grp.fieldKey === 'department' ? 'department' : 'employee_group',
+                                                                        grp.value
+                                                                    )
+                                                                }
+                                                                className={`px-2.5 py-1.5 rounded-lg font-bold transition-colors ${
+                                                                    grp.fieldKey === 'department'
+                                                                        ? 'bg-blue-100 hover:bg-blue-200 text-blue-800'
+                                                                        : 'bg-purple-100 hover:bg-purple-200 text-purple-800'
+                                                                }`}
+                                                                title={`Queue '${grp.value}' to be created in this import`}
+                                                            >
+                                                                + Create &ldquo;{grp.value}&rdquo;
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            )
+                        )}
+
                         {/* Overview Stats */}
                         <div className={`grid grid-cols-2 sm:grid-cols-3 ${overviewTiles.length > 6 ? 'lg:grid-cols-4 xl:grid-cols-7' : 'lg:grid-cols-6'} gap-4`}>
                             {overviewTiles.map((tile, idx) => (
@@ -5436,7 +6178,7 @@ export default function App() {
                         <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden">
                             {/* Table Controls Header */}
                             <div className="p-6 border-b border-gray-200 flex flex-wrap justify-between items-center gap-4 bg-gray-50/50">
-                                <div className="flex gap-2">
+                                <div className="flex flex-wrap gap-2">
                                     <button 
                                         onClick={() => setReviewTab('all')}
                                         className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors ${reviewTab === 'all' ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}
@@ -5473,19 +6215,114 @@ export default function App() {
                                             To Update ({reviewStats.toUpdate})
                                         </button>
                                     )}
+                                    {appMode !== 'delete' && (
+                                        <button 
+                                            onClick={() => setReviewTab('errors')}
+                                            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                                                reviewTab === 'errors'
+                                                    ? 'bg-red-600 text-white'
+                                                    : totalErrorCount > 0
+                                                        ? 'bg-red-50 text-red-700 border border-red-200 hover:bg-red-100'
+                                                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                                            }`}
+                                        >
+                                            Validation Errors ({totalErrorCount})
+                                        </button>
+                                    )}
                                 </div>
 
                                 <input 
                                     type="text" 
                                     value={reviewSearch} 
                                     onChange={(e) => setReviewSearch(e.target.value)}
-                                    placeholder="Search structure..."
-                                    className="px-3.5 py-1.5 border border-gray-300 rounded-xl text-xs bg-white w-60"
+                                    placeholder="Search structure or errors..."
+                                    className="px-3.5 py-1.5 border border-gray-300 rounded-xl text-xs bg-white w-64"
                                 />
                             </div>
 
+                            {/* Bulk Change Mapped Values Panel */}
+                            {appMode !== 'delete' && hasEditablePosOrSec && (
+                                <div className="px-6 py-4 bg-slate-50 border-b border-gray-200 space-y-3">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-xs font-bold text-gray-800 uppercase tracking-wider">Bulk Change Mapped Values</span>
+                                            <span className="text-xs text-gray-500">Find and replace Department, Employee Group, Section, or Revenue Unit across rows</span>
+                                        </div>
+                                        {(reviewTab !== 'all' || reviewSearch.trim() !== '') && (
+                                            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-gray-700 cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={bulkOnlyFiltered}
+                                                    onChange={(e) => {
+                                                        setBulkOnlyFiltered(e.target.checked);
+                                                        setBulkCurrentValue('');
+                                                    }}
+                                                    className="w-3.5 h-3.5 text-blue-600 rounded border-gray-300"
+                                                />
+                                                <span>Only apply to filtered rows ({filteredReviewItems.length})</span>
+                                            </label>
+                                        )}
+                                    </div>
+
+                                    <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+                                        <div>
+                                            <label className="block text-xs font-semibold text-gray-700 mb-1">Field</label>
+                                            <select
+                                                value={bulkField}
+                                                onChange={(e) => {
+                                                    setBulkField(e.target.value as ValidationFieldType);
+                                                    setBulkCurrentValue('');
+                                                    setBulkNewValue('');
+                                                }}
+                                                className="w-full p-2 bg-white border border-gray-300 rounded-lg text-xs font-medium"
+                                            >
+                                                <option value="department">Department</option>
+                                                <option value="employeeGroup">Employee Group</option>
+                                                <option value="section">Section</option>
+                                                <option value="revenueUnit">Revenue Unit</option>
+                                            </select>
+                                        </div>
+
+                                        <div>
+                                            <label className="block text-xs font-semibold text-gray-700 mb-1">Current Value in Review</label>
+                                            <SearchableOptionSelect
+                                                value={bulkCurrentValue}
+                                                onChange={(val) => setBulkCurrentValue(val)}
+                                                options={bulkCurrentDropdownOptions}
+                                                placeholder="-- Select value to replace --"
+                                                searchPlaceholder="Search values in review..."
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <label className="block text-xs font-semibold text-gray-700 mb-1">Replace With (Portal / File)</label>
+                                            <SearchableOptionSelect
+                                                value={bulkNewValue}
+                                                onChange={(val) => setBulkNewValue(val)}
+                                                options={bulkNewDropdownOptions}
+                                                allowClear={bulkField === 'section' || bulkField === 'revenueUnit'}
+                                                placeholder="-- Select correct match --"
+                                                searchPlaceholder="Search portal / file options..."
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <button
+                                                type="button"
+                                                onClick={handleApplyBulkChange}
+                                                disabled={!bulkCurrentValue || !bulkNewValue || bulkMatchingIndices.length === 0}
+                                                className="w-full py-2 px-4 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 text-white font-bold rounded-lg text-xs transition-colors"
+                                            >
+                                                Apply to {bulkMatchingIndices.length} {bulkMatchingIndices.length === 1 ? 'item' : 'items'}
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+
                             {/* Table */}
-                            <div className="overflow-x-auto">                                <table className="w-full text-left text-sm">
+                            <div className="overflow-x-auto">
+                                <table className="w-full text-left text-sm">
                                     <thead className="bg-gray-100 text-gray-700 uppercase text-xs font-bold border-b border-gray-200">
                                         <tr>
                                             <th className="p-4 w-12 text-center">#</th>
@@ -5498,10 +6335,129 @@ export default function App() {
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-gray-100">
-                                        {filteredReviewItems.length > 0 ? (
-                                            filteredReviewItems.map((item, idx) => (
-                                                <tr key={idx} className="hover:bg-gray-50/80 transition-colors">
-                                                    <td className="p-4 text-center text-gray-400 font-mono text-xs">{idx + 1}</td>
+                                        {paginatedReviewItems.length > 0 ? (
+                                            paginatedReviewItems.map(({ item, originalIndex, validationErrors }, idx) => {
+                                                const deptErr = validationErrors.find(e => e.fieldKey === 'department');
+                                                const groupErr = validationErrors.find(e => e.fieldKey === 'employeeGroup');
+                                                const secErr = validationErrors.find(e => e.fieldKey === 'section');
+                                                const revErr = validationErrors.find(e => e.fieldKey === 'revenueUnit');
+                                                const rowHasErr = validationErrors.length > 0 || item.status === 'error';
+                                                const rowWasFixedInSession = !rowHasErr && resolvedInSessionRows.has(originalIndex);
+                                                const actionTypeKey = `${item.type}:${item.action}`;
+
+                                                const renderRowFixControl = (
+                                                    fieldKey: ValidationFieldType,
+                                                    err: ItemValidationError | undefined,
+                                                    placeholder: string,
+                                                    allowClearOption: boolean
+                                                ) => {
+                                                    const origVal = originalInvalidValues[`${originalIndex}::${fieldKey}`];
+                                                    const currentVal = getPayloadFieldValue(item, fieldKey);
+                                                    const remainingGroup =
+                                                        origVal !== undefined && !err
+                                                            ? validationGroupByKey.get(`${actionTypeKey}::${fieldKey}::${origVal}`)
+                                                            : undefined;
+
+                                                    if (!err) {
+                                                        if (origVal === undefined) return null;
+                                                        return (
+                                                            <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                                                <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-bold">
+                                                                    ✓ Fixed{origVal ? ` (was "${origVal}")` : ''}
+                                                                </span>
+                                                                {remainingGroup && remainingGroup.matchCount > 0 && (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() =>
+                                                                            applyBulkUpdates(
+                                                                                remainingGroup.rowIndices.map(rIdx => ({
+                                                                                    rowIndex: rIdx,
+                                                                                    fieldKey,
+                                                                                    newValue: currentVal,
+                                                                                }))
+                                                                            )
+                                                                        }
+                                                                        className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold transition-colors"
+                                                                    >
+                                                                        Apply &ldquo;{currentVal || 'Empty'}&rdquo; to {remainingGroup.matchCount} remaining
+                                                                    </button>
+                                                                )}
+                                                            </div>
+                                                        );
+                                                    }
+
+                                                    const matchingGroup = validationGroupByKey.get(
+                                                        `${err.actionType}::${err.fieldKey}::${err.value}`
+                                                    );
+                                                    const matchCount = matchingGroup?.matchCount || 1;
+
+                                                    return (
+                                                        <div className="space-y-1.5 pt-0.5">
+                                                            {err.recommendedMatch && (
+                                                                <div className="flex flex-wrap items-center gap-1">
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() =>
+                                                                            handleSingleReviewFieldFix(
+                                                                                originalIndex,
+                                                                                fieldKey,
+                                                                                err.recommendedMatch!.value
+                                                                            )
+                                                                        }
+                                                                        className="px-2 py-0.5 rounded bg-emerald-100 hover:bg-emerald-200 text-emerald-900 font-bold text-[11px] transition-colors"
+                                                                    >
+                                                                        ★ Suggested: {err.recommendedMatch.value} ({Math.round(err.recommendedMatch.score * 100)}%)
+                                                                    </button>
+                                                                    {matchCount > 1 && matchingGroup && (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() =>
+                                                                                applyBulkUpdates(
+                                                                                    matchingGroup.rowIndices.map(rIdx => ({
+                                                                                        rowIndex: rIdx,
+                                                                                        fieldKey,
+                                                                                        newValue: err.recommendedMatch!.value,
+                                                                                    }))
+                                                                                )
+                                                                            }
+                                                                            className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] transition-colors"
+                                                                        >
+                                                                            Apply to all ({matchCount})
+                                                                        </button>
+                                                                    )}
+                                                                </div>
+                                                            )}
+                                                            <div className="max-w-[250px]">
+                                                                <SearchableOptionSelect
+                                                                    value=""
+                                                                    onChange={(val) =>
+                                                                        handleSingleReviewFieldFix(originalIndex, fieldKey, val)
+                                                                    }
+                                                                    options={err.allowedOptions}
+                                                                    recommendedMatch={err.recommendedMatch}
+                                                                    allowClear={allowClearOption}
+                                                                    clearLabel={`-- Clear ${err.field} --`}
+                                                                    placeholder={placeholder}
+                                                                    searchPlaceholder={`Search ${err.field.toLowerCase()}...`}
+                                                                    variant="error"
+                                                                />
+                                                            </div>
+                                                        </div>
+                                                    );
+                                                };
+
+                                                return (
+                                                <tr
+                                                    key={originalIndex}
+                                                    className={
+                                                        rowHasErr
+                                                            ? 'bg-red-50/40 hover:bg-red-50/70 transition-colors'
+                                                            : rowWasFixedInSession
+                                                            ? 'bg-emerald-50/40 hover:bg-emerald-50/70 transition-colors'
+                                                            : 'hover:bg-gray-50/80 transition-colors'
+                                                    }
+                                                >
+                                                    <td className="p-4 text-center text-gray-400 font-mono text-xs">{reviewRowOffset + idx + 1}</td>
                                                     <td className="p-4">
                                                         <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${
                                                             item.type === 'department' ? 'bg-blue-100 text-blue-800' : 
@@ -5554,8 +6510,18 @@ export default function App() {
                                                             </div>
                                                         )}
                                                         {item.type === 'section' && (
-                                                            <div className="space-y-1">
-                                                                {item.updatePayload?.departmentName && <div><span className="font-semibold text-gray-800">Dept:</span> {item.updatePayload.departmentName}</div>}
+                                                            <div className="space-y-1.5">
+                                                                {(item.updatePayload?.departmentName || deptErr || originalInvalidValues[`${originalIndex}::department`] !== undefined) && (
+                                                                    <div className="space-y-1">
+                                                                        <div className={deptErr ? 'text-red-700 font-semibold' : ''}>
+                                                                            <span className="font-semibold">Dept:</span>{' '}
+                                                                            <span className={deptErr ? 'bg-red-100 px-1.5 py-0.5 rounded' : ''}>
+                                                                                {item.updatePayload?.departmentName || '(Missing)'}
+                                                                            </span>
+                                                                        </div>
+                                                                        {renderRowFixControl('department', deptErr, 'Search & fix Department...', false)}
+                                                                    </div>
+                                                                )}
                                                                 {item.action === 'update' && item.updatePayload?.name && item.updatePayload.name !== item.name && (
                                                                     <div><span className="font-semibold text-amber-800">New Name:</span> <span className="font-bold text-gray-900">{item.updatePayload.name}</span></div>
                                                                 )}
@@ -5581,9 +6547,29 @@ export default function App() {
                                                             <div><span className="font-semibold text-gray-800">Description:</span> {item.updatePayload.description}</div>
                                                         )}
                                                         {item.type === 'position' && item.updatePayload && (
-                                                            <div className="space-y-1">
-                                                                {item.updatePayload.departmentName && <div><span className="font-semibold text-gray-800">Department:</span> {item.updatePayload.departmentName}</div>}
-                                                                {item.updatePayload.employeeGroupName && <div><span className="font-semibold text-gray-800">Employee Group:</span> {item.updatePayload.employeeGroupName}</div>}
+                                                            <div className="space-y-1.5">
+                                                                {(item.updatePayload.departmentName || deptErr || originalInvalidValues[`${originalIndex}::department`] !== undefined) && (
+                                                                    <div className="space-y-1">
+                                                                        <div className={deptErr ? 'text-red-700 font-semibold' : ''}>
+                                                                            <span className="font-semibold">Department:</span>{' '}
+                                                                            <span className={deptErr ? 'bg-red-100 px-1.5 py-0.5 rounded' : ''}>
+                                                                                {item.updatePayload.departmentName || '(Missing)'}
+                                                                            </span>
+                                                                        </div>
+                                                                        {renderRowFixControl('department', deptErr, 'Search & fix Department...', false)}
+                                                                    </div>
+                                                                )}
+                                                                {(item.updatePayload.employeeGroupName || groupErr || originalInvalidValues[`${originalIndex}::employeeGroup`] !== undefined) && (
+                                                                    <div className="space-y-1">
+                                                                        <div className={groupErr ? 'text-red-700 font-semibold' : ''}>
+                                                                            <span className="font-semibold">Employee Group:</span>{' '}
+                                                                            <span className={groupErr ? 'bg-red-100 px-1.5 py-0.5 rounded' : ''}>
+                                                                                {item.updatePayload.employeeGroupName || '(Missing)'}
+                                                                            </span>
+                                                                        </div>
+                                                                        {renderRowFixControl('employeeGroup', groupErr, 'Search & fix Employee Group...', false)}
+                                                                    </div>
+                                                                )}
                                                                 {item.action === 'update' && item.updatePayload.name && item.updatePayload.name !== item.name && (
                                                                     <div><span className="font-semibold text-amber-800">New Name:</span> <span className="font-bold text-gray-900">{item.updatePayload.name}</span></div>
                                                                 )}
@@ -5594,27 +6580,64 @@ export default function App() {
                                                                         <span className="font-mono text-xs">{item.updatePayload.color}</span>
                                                                     </div>
                                                                 )}
-                                                                {item.updatePayload.sectionName && <div><span className="font-semibold text-gray-800">Section:</span> {item.updatePayload.sectionName}</div>}
+                                                                {(item.updatePayload.sectionName || secErr || originalInvalidValues[`${originalIndex}::section`] !== undefined) && (
+                                                                    <div className="space-y-1">
+                                                                        <div className={secErr ? 'text-red-700 font-semibold' : ''}>
+                                                                            <span className="font-semibold">Section:</span>{' '}
+                                                                            <span className={secErr ? 'bg-red-100 px-1.5 py-0.5 rounded' : ''}>
+                                                                                {item.updatePayload.sectionName || '(Cleared)'}
+                                                                            </span>
+                                                                        </div>
+                                                                        {renderRowFixControl('section', secErr, 'Search & fix Section...', true)}
+                                                                    </div>
+                                                                )}
                                                                 {item.updatePayload.affectRevenue !== undefined && <div><span className="font-semibold text-gray-800">Payroll %:</span> {String(item.updatePayload.affectRevenue)}</div>}
                                                                 {(item.updatePayload.validFrom || item.updatePayload.validTo) && <div><span className="font-semibold text-gray-800">Validity:</span> {item.updatePayload.validFrom || 'Any'} &rarr; {item.updatePayload.validTo || 'Any'}</div>}
                                                                 {item.updatePayload.skills && <div><span className="font-semibold text-gray-800">Skills:</span> {item.updatePayload.skills}</div>}
-                                                                {item.updatePayload.revenueUnitName && <div><span className="font-semibold text-gray-800">Rev Unit:</span> {item.updatePayload.revenueUnitName}</div>}
+                                                                {(item.updatePayload.revenueUnitName || revErr || originalInvalidValues[`${originalIndex}::revenueUnit`] !== undefined) && (
+                                                                    <div className="space-y-1">
+                                                                        <div className={revErr ? 'text-red-700 font-semibold' : ''}>
+                                                                            <span className="font-semibold">Rev Unit:</span>{' '}
+                                                                            <span className={revErr ? 'bg-red-100 px-1.5 py-0.5 rounded' : ''}>
+                                                                                {item.updatePayload.revenueUnitName || '(Cleared)'}
+                                                                            </span>
+                                                                        </div>
+                                                                        {renderRowFixControl('revenueUnit', revErr, 'Search & fix Revenue Unit...', true)}
+                                                                    </div>
+                                                                )}
                                                             </div>
                                                         )}
                                                         {(item.type === 'department' && !(item.updatePayload?.name !== item.name || item.updatePayload?.number || item.number)) || 
-                                                         (item.type === 'section' && !(item.updatePayload?.departmentName || item.updatePayload?.name || item.updatePayload?.color)) ||
+                                                         (item.type === 'section' && !(item.updatePayload?.departmentName || item.updatePayload?.name || item.updatePayload?.color || deptErr)) ||
                                                          (item.type === 'employee_group' && !item.updatePayload) ||
                                                          (item.type === 'position' && !item.updatePayload) ||
                                                          (item.type === 'skill' && !item.updatePayload?.description) ? (
                                                             <span className="italic text-gray-400">None</span>
                                                         ) : null}
                                                     </td>
-                                                    <td className="p-4 text-xs text-gray-600">
-                                                        {item.resultMessage || (item.action === 'create' ? 'Ready to create' : item.action === 'delete' ? 'Scheduled for deletion' : item.action === 'update' ? 'Scheduled for update' : 'Existing item')}
+                                                    <td className="p-4 text-xs">
+                                                        {validationErrors.length > 0 ? (
+                                                            <div className="space-y-1">
+                                                                {validationErrors.map((err, eIdx) => (
+                                                                    <div key={eIdx} className="text-red-700 font-semibold flex items-start gap-1">
+                                                                        <span className="shrink-0">✗</span>
+                                                                        <span>{err.message}</span>
+                                                                    </div>
+                                                                ))}
+                                                            </div>
+                                                        ) : rowWasFixedInSession ? (
+                                                            <span className="text-emerald-700 font-bold">
+                                                                ✓ Resolved &amp; ready
+                                                            </span>
+                                                        ) : (
+                                                            <span className={item.status === 'error' ? 'text-red-700 font-semibold' : 'text-gray-600'}>
+                                                                {item.resultMessage || (item.action === 'create' ? 'Ready to create' : item.action === 'delete' ? 'Scheduled for deletion' : item.action === 'update' ? 'Scheduled for update' : 'Existing item')}
+                                                            </span>
+                                                        )}
                                                     </td>
                                                     <td className="p-4 text-center">
                                                         <button 
-                                                            onClick={() => handleRemoveReviewItem(idx)}
+                                                            onClick={() => handleRemoveReviewItem(originalIndex)}
                                                             className="text-gray-400 hover:text-red-600 transition-colors p-1"
                                                             title="Remove from queue"
                                                         >
@@ -5622,7 +6645,8 @@ export default function App() {
                                                         </button>
                                                     </td>
                                                 </tr>
-                                            ))
+                                                );
+                                            })
                                         ) : (
                                             <tr>
                                                 <td colSpan={7} className="p-8 text-center text-gray-400 text-sm italic">
@@ -5632,6 +6656,92 @@ export default function App() {
                                         )}
                                     </tbody>
                                 </table>
+                            </div>
+
+                            {/* Table Footer: Rows per page (bottom left) & Pagination controls (bottom right) */}
+                            <div className="px-6 py-4 border-t border-gray-200 bg-gray-50/70 flex flex-wrap items-center justify-between gap-4">
+                                <div className="flex flex-wrap items-center gap-3">
+                                    <span className="text-xs font-semibold text-gray-600">Rows per page:</span>
+                                    <div className="inline-flex items-center gap-1">
+                                        {([50, 100, 200, 'all'] as const).map((sizeOption) => {
+                                            const isActive = reviewPageSize === sizeOption;
+                                            return (
+                                                <button
+                                                    key={String(sizeOption)}
+                                                    type="button"
+                                                    onClick={() => setReviewPageSize(sizeOption)}
+                                                    className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-colors ${
+                                                        isActive
+                                                            ? 'bg-blue-600 text-white shadow-sm'
+                                                            : 'bg-white text-gray-700 border border-gray-300 hover:bg-gray-100'
+                                                    }`}
+                                                >
+                                                    {sizeOption === 'all' ? 'All' : sizeOption}
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                    <span className="text-xs text-gray-500">
+                                        {filteredReviewItems.length === 0
+                                            ? 'Showing 0 items'
+                                            : `Showing ${reviewRowOffset + 1}–${Math.min(reviewRowOffset + paginatedReviewItems.length, filteredReviewItems.length)} of ${filteredReviewItems.length}`}
+                                    </span>
+                                </div>
+
+                                {reviewPageSize !== 'all' && reviewTotalPages > 1 && (
+                                    <div className="flex items-center gap-1.5">
+                                        <button
+                                            type="button"
+                                            onClick={() => setReviewPage((p) => Math.max(1, p - 1))}
+                                            disabled={reviewPage <= 1}
+                                            className="px-3 py-1 rounded-lg text-xs font-bold bg-white border border-gray-300 text-gray-700 hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                                        >
+                                            Previous
+                                        </button>
+                                        {(() => {
+                                            const pages: (number | 'ellipsis-left' | 'ellipsis-right')[] = [];
+                                            if (reviewTotalPages <= 7) {
+                                                for (let p = 1; p <= reviewTotalPages; p++) pages.push(p);
+                                            } else {
+                                                pages.push(1);
+                                                if (reviewPage > 3) pages.push('ellipsis-left');
+                                                const startPage = Math.max(2, reviewPage - 1);
+                                                const endPage = Math.min(reviewTotalPages - 1, reviewPage + 1);
+                                                for (let p = startPage; p <= endPage; p++) pages.push(p);
+                                                if (reviewPage < reviewTotalPages - 2) pages.push('ellipsis-right');
+                                                pages.push(reviewTotalPages);
+                                            }
+                                            return pages.map((p) =>
+                                                typeof p === 'string' ? (
+                                                    <span key={p} className="px-1.5 text-xs text-gray-400 select-none">
+                                                        &hellip;
+                                                    </span>
+                                                ) : (
+                                                    <button
+                                                        key={p}
+                                                        type="button"
+                                                        onClick={() => setReviewPage(p)}
+                                                        className={`min-w-[28px] px-2 py-1 rounded-lg text-xs font-bold transition-colors ${
+                                                            reviewPage === p
+                                                                ? 'bg-blue-600 text-white shadow-sm'
+                                                                : 'bg-white border border-gray-300 text-gray-700 hover:bg-gray-100'
+                                                        }`}
+                                                    >
+                                                        {p}
+                                                    </button>
+                                                )
+                                            );
+                                        })()}
+                                        <button
+                                            type="button"
+                                            onClick={() => setReviewPage((p) => Math.min(reviewTotalPages, p + 1))}
+                                            disabled={reviewPage >= reviewTotalPages}
+                                            className="px-3 py-1 rounded-lg text-xs font-bold bg-white border border-gray-300 text-gray-700 hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                                        >
+                                            Next
+                                        </button>
+                                    </div>
+                                )}
                             </div>
                         </div>
 
@@ -5727,20 +6837,34 @@ export default function App() {
                                 {(appMode === 'delete' && deleteInputMethod === 'selection') ? 'Back to Selection' : 'Back to Mapping / Config'}
                             </button>
 
-                            <button 
-                                onClick={() => setShowExecuteConfirm(true)}
-                                disabled={reviewItems.filter(i => i.action === 'create' || i.action === 'delete' || i.action === 'update').length === 0}
-                                className={`px-8 py-3.5 text-white font-bold rounded-xl shadow-lg transition-all text-sm flex items-center gap-2 ${
-                                    reviewItems.filter(i => i.action === 'create' || i.action === 'delete' || i.action === 'update').length === 0
-                                        ? 'bg-gray-400 cursor-not-allowed shadow-none'
-                                        : appMode === 'delete' 
-                                            ? 'bg-red-600 hover:bg-red-700 hover:shadow-xl' 
-                                            : 'bg-green-600 hover:bg-green-700 hover:shadow-xl'
-                                }`}
-                            >
-                                <span>{appMode === 'delete' ? 'Confirm Deletions' : 'Confirm & Import Structure'}</span>
-                                <ArrowRightIcon className="w-5 h-5" />
-                            </button>
+                            <div className="flex flex-wrap items-center gap-3">
+                                {appMode !== 'delete' && (validationSummary.errors.length > 0 || requiresRevalidation) ? (
+                                    <button
+                                        type="button"
+                                        onClick={handleRevalidate}
+                                        disabled={reviewItems.filter(i => i.action === 'create' || i.action === 'delete' || i.action === 'update').length === 0}
+                                        className="px-8 py-3.5 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 text-white font-bold rounded-xl shadow-lg hover:shadow-xl transition-all text-sm flex items-center gap-2"
+                                    >
+                                        <RefreshIcon className="w-4 h-4" />
+                                        <span>Re-validate</span>
+                                    </button>
+                                ) : (
+                                    <button 
+                                        onClick={() => setShowExecuteConfirm(true)}
+                                        disabled={reviewItems.filter(i => i.action === 'create' || i.action === 'delete' || i.action === 'update').length === 0}
+                                        className={`px-8 py-3.5 text-white font-bold rounded-xl shadow-lg transition-all text-sm flex items-center gap-2 ${
+                                            reviewItems.filter(i => i.action === 'create' || i.action === 'delete' || i.action === 'update').length === 0
+                                                ? 'bg-gray-400 cursor-not-allowed shadow-none'
+                                                : appMode === 'delete' 
+                                                    ? 'bg-red-600 hover:bg-red-700 hover:shadow-xl' 
+                                                    : 'bg-green-600 hover:bg-green-700 hover:shadow-xl'
+                                        }`}
+                                    >
+                                        <span>{appMode === 'delete' ? 'Confirm Deletions' : 'Confirm & Import Structure'}</span>
+                                        <ArrowRightIcon className="w-5 h-5" />
+                                    </button>
+                                )}
+                            </div>
                         </div>
                     </div>
                 )}
@@ -5914,33 +7038,38 @@ export default function App() {
                                 <>
                                     {reviewStats.toDeleteDept > 0 && <li className="text-red-600">Delete {reviewStats.toDeleteDept} Departments</li>}
                                     {reviewStats.toDeleteGroup > 0 && <li className="text-red-600">Delete {reviewStats.toDeleteGroup} Employee Groups</li>}
+                                    {reviewStats.toDeleteSkill > 0 && <li className="text-red-600">Delete {reviewStats.toDeleteSkill} Skills</li>}
                                     {reviewStats.toDeleteSection > 0 && <li className="text-red-600">Delete {reviewStats.toDeleteSection} Sections</li>}
                                     {reviewStats.toDeletePosition > 0 && <li className="text-red-600">Delete {reviewStats.toDeletePosition} Positions</li>}
-                                    {reviewStats.toDeleteSkill > 0 && <li className="text-red-600">Delete {reviewStats.toDeleteSkill} Skills</li>}
                                     {reviewStats.toDelete === 0 && <li className="text-gray-500">No items selected to delete</li>}
                                 </>
                             ) : appMode === 'update' ? (
                                 <>
                                     {reviewStats.toUpdateDept > 0 && <li className="text-amber-600">Update {reviewStats.toUpdateDept} Departments</li>}
                                     {reviewStats.toUpdateGroup > 0 && <li className="text-amber-600">Update {reviewStats.toUpdateGroup} Employee Groups</li>}
+                                    {reviewStats.toUpdateSkill > 0 && <li className="text-amber-600">Update {reviewStats.toUpdateSkill} Skills</li>}
                                     {reviewStats.toUpdateSection > 0 && <li className="text-amber-600">Update {reviewStats.toUpdateSection} Sections</li>}
                                     {reviewStats.toUpdatePosition > 0 && <li className="text-amber-600">Update {reviewStats.toUpdatePosition} Positions</li>}
-                                    {reviewStats.toUpdateSkill > 0 && <li className="text-amber-600">Update {reviewStats.toUpdateSkill} Skills</li>}
                                     {reviewStats.toUpdate === 0 && <li className="text-gray-500">No items scheduled to update</li>}
                                 </>
                             ) : (
                                 <>
                                     {reviewStats.toCreateDept > 0 && <li>Create {reviewStats.toCreateDept} new Departments</li>}
                                     {reviewStats.toCreateGroup > 0 && <li>Create {reviewStats.toCreateGroup} new Employee Groups</li>}
+                                    {reviewStats.toCreateSkill > 0 && <li>Create {reviewStats.toCreateSkill} new Skills</li>}
                                     {reviewStats.toCreateSection > 0 && <li>Create {reviewStats.toCreateSection} new Sections</li>}
                                     {reviewStats.toCreatePosition > 0 && <li>Create {reviewStats.toCreatePosition} new Positions</li>}
-                                    {reviewStats.toCreateSkill > 0 && <li>Create {reviewStats.toCreateSkill} new Skills</li>}
                                     {reviewStats.toUpdate > 0 && <li className="text-amber-600">Update {reviewStats.toUpdate} existing items</li>}
                                     {reviewStats.toDelete > 0 && <li className="text-red-600">Delete {reviewStats.toDelete} items</li>}
                                 </>
                             )}
                             {reviewStats.skipped > 0 && <li className="text-gray-500">Skip {reviewStats.skipped} items</li>}
                         </ul>
+                        {appMode !== 'delete' && totalErrorCount > 0 && (
+                            <div className="mt-3 p-3 bg-red-50 border border-red-200 rounded-lg text-red-800 text-xs font-semibold">
+                                Warning: {totalErrorCount} {totalErrorCount === 1 ? 'item still has' : 'items still have'} unresolved validation errors and may fail during execution.
+                            </div>
+                        )}
                         {appMode === 'delete' && <p className="mt-4 text-red-600 font-bold">Are you sure you want to permanently delete these items?</p>}
                         {appMode === 'update' && <p className="mt-4 text-amber-600 font-bold">This will apply the configured updates to the selected items.</p>}
                     </div>
